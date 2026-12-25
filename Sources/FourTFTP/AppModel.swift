@@ -1,0 +1,353 @@
+import Foundation
+import AppKit
+
+/// 全局协调：多台服务器、配置持久化、rclone 配置生成、开机自启
+final class AppModel: ObservableObject {
+
+    static let shared = AppModel()
+
+    @Published private(set) var mounts: [ServerMount] = []
+
+    @Published var launchAtLogin: Bool {
+        didSet { setLaunchAtLogin(launchAtLogin) }
+    }
+
+    private(set) var store: AppStore
+    private var timer: Timer?
+
+    let logURL: URL = {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let u = dir.appendingPathComponent("4tftp-app.log")
+        if !FileManager.default.fileExists(atPath: u.path) {
+            FileManager.default.createFile(atPath: u.path, contents: nil)
+        }
+        return u
+    }()
+
+    var rcloneURL: URL? { Bundle.main.url(forResource: "rclone", withExtension: nil) }
+
+    init() {
+        store = AppStore.load()
+        launchAtLogin = UserDefaults.standard.bool(forKey: "launchAtLogin")
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { _ in
+            AppModel.shared.terminateChildren()
+        }
+        cleanStaleProcesses()
+        buildMounts()
+        startTimer()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.startAll()
+        }
+    }
+
+    // MARK: - 派生状态
+
+    var configured: Bool { !store.servers.isEmpty }
+
+    var summary: String {
+        if mounts.isEmpty { return "未添加服务器" }
+        let on = mounts.filter { $0.mounted }.count
+        return "\(on)/\(mounts.count) 块盘已挂载"
+    }
+
+    var menuBarSymbol: String {
+        if mounts.isEmpty { return "externaldrive.badge.questionmark" }
+        if mounts.contains(where: { $0.mounted }) { return "externaldrive.connected.to.line.below" }
+        if mounts.allSatisfy({ !$0.serverOK }) { return "externaldrive.badge.questionmark" }
+        return "externaldrive.badge.xmark"
+    }
+
+    // MARK: - 构建实例
+
+    private func buildMounts() {
+        guard let rclone = rcloneURL else {
+            mounts = []
+            return
+        }
+        var used = Set<String>()
+        var usedPorts = Set<Int>()
+        var changed = false
+
+        for i in store.servers.indices {
+            var p = store.servers[i]
+            let slug = uniqueSlug(p.slugBase, used: &used)
+            if usedPorts.contains(p.webdavPort) || p.webdavPort < 18099 {
+                p.webdavPort = nextFreePort(used: usedPorts)
+                store.servers[i] = p
+                changed = true
+            }
+            usedPorts.insert(p.webdavPort)
+
+            let m = ServerMount(profile: p,
+                                slug: slug,
+                                remoteName: Self.remoteName(for: p.id),
+                                confURL: AppStore.rcloneConfURL,
+                                rcloneURL: rclone,
+                                logURL: logURL)
+            mounts.append(m)
+        }
+        if changed { try? store.save() }
+        _ = writeRcloneConf()
+    }
+
+    private func startAll() {
+        for m in mounts { m.start() }
+    }
+
+    static func remoteName(for id: UUID) -> String {
+        "srv_" + id.uuidString.replacingOccurrences(of: "-", with: "").prefix(8)
+    }
+
+    private func uniqueSlug(_ base: String, used: inout Set<String>) -> String {
+        var candidate = base
+        var n = 2
+        while used.contains(candidate.lowercased()) {
+            candidate = "\(base)-\(n)"
+            n += 1
+        }
+        used.insert(candidate.lowercased())
+        return candidate
+    }
+
+    private func nextFreePort(used: Set<Int> = []) -> Int {
+        var busy = used
+        for s in store.servers { busy.insert(s.webdavPort) }
+        for m in mounts { busy.insert(m.profile.webdavPort) }
+        var p = 18099
+        while busy.contains(p) { p += 1 }
+        return p
+    }
+
+    /// 把全部服务器写进一份 rclone.conf（密码用 rclone obscure 加密）
+    @discardableResult
+    func writeRcloneConf() -> Bool {
+        guard let rclone = rcloneURL else { return false }
+        var body = ""
+        for p in store.servers where p.isValid {
+            guard let obscured = obscure(rclone, p.password) else { continue }
+            body += """
+            [\(Self.remoteName(for: p.id))]
+            type = sftp
+            host = \(p.host)
+            user = \(p.username)
+            port = \(p.port)
+            pass = \(obscured)
+            shell_type = unix
+            md5sum_command = md5sum
+            sha1sum_command = sha1sum
+
+            """
+        }
+        do {
+            try body.write(to: AppStore.rcloneConfURL, atomically: true, encoding: .utf8)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                                   ofItemAtPath: AppStore.rcloneConfURL.path)
+            return true
+        } catch {
+            appendLog("写 rclone.conf 失败: \(error)")
+            return false
+        }
+    }
+
+    private func obscure(_ rclone: URL, _ password: String) -> String? {
+        let p = Process()
+        p.executableURL = rclone
+        p.arguments = ["obscure", password]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        do { try p.run() } catch { return nil }
+        p.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let s = String(data: data, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return s.isEmpty ? nil : s
+    }
+
+    // MARK: - 增删改
+
+    func addServer(_ profile: ServerProfile) {
+        var p = profile
+        p.webdavPort = nextFreePort()
+        store.servers.append(p)
+        try? store.save()
+        writeRcloneConf()
+        guard let rclone = rcloneURL else { return }
+
+        var used = Set<String>()
+        for m in mounts { used.insert(m.slug.lowercased()) }
+        let slug = uniqueSlug(p.slugBase, used: &used)
+
+        let m = ServerMount(profile: p,
+                            slug: slug,
+                            remoteName: Self.remoteName(for: p.id),
+                            confURL: AppStore.rcloneConfURL,
+                            rcloneURL: rclone,
+                            logURL: logURL)
+        mounts.append(m)
+        m.start()
+        appendLog("添加服务器 \(p.displayName) slug=\(slug) port=\(p.webdavPort)")
+    }
+
+    func updateServer(_ profile: ServerProfile) {
+        guard let idx = store.servers.firstIndex(where: { $0.id == profile.id }) else { return }
+        store.servers[idx] = profile
+        try? store.save()
+        writeRcloneConf()
+
+        guard let m = mounts.first(where: { $0.id == profile.id }) else { return }
+
+        var used = Set<String>()
+        for other in mounts where other.id != profile.id { used.insert(other.slug.lowercased()) }
+        let slug = uniqueSlug(profile.slugBase, used: &used)
+        m.apply(profile: profile, slug: slug)
+        appendLog("更新服务器 \(profile.displayName) slug=\(slug)")
+    }
+
+    func removeServer(id: UUID) {
+        guard let m = mounts.first(where: { $0.id == id }) else { return }
+        mounts.removeAll { $0.id == id }
+        store.servers.removeAll { $0.id == id }
+        try? store.save()
+        writeRcloneConf()
+        DispatchQueue.global().async {
+            m.shutdownSync()
+        }
+        appendLog("移除服务器 \(m.profile.displayName)")
+    }
+
+    func renameServer(id: UUID, to name: String) {
+        guard var p = store.servers.first(where: { $0.id == id }) else { return }
+        p.name = name
+        updateServer(p)
+    }
+
+    func reconnectAll() {
+        for m in mounts { m.reconnect() }
+    }
+
+    // MARK: - 残留进程清理
+
+    /// app 被强杀后 rclone / dns-sd 会变成孤儿并占着端口，启动时收尸
+    private func cleanStaleProcesses() {
+        // 只杀本 app 自带的 rclone（路径唯一，不影响系统里的其它 rclone）
+        let marker = "4T FTP.app/Contents/Resources/rclone serve webdav"
+        for pid in pidsMatching(marker) {
+            kill(pid, SIGKILL)
+            appendLog("清理残留 rclone pid=\(pid)")
+        }
+        // 清理我们自己注册的 mDNS（_http._tcp + 127.0.0.1）
+        let ps = Process()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-axo", "pid=,command="]
+        let pipe = Pipe()
+        ps.standardOutput = pipe
+        ps.standardError = FileHandle.nullDevice
+        try? ps.run()
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        ps.waitUntilExit()
+        for line in out.split(separator: "\n") {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            guard t.contains("dns-sd -P"), t.contains("_http._tcp"), t.contains(" 127.0.0.1") else { continue }
+            if let pidStr = t.split(separator: " ").first, let pid = Int32(pidStr) {
+                kill(pid, SIGKILL)
+            }
+        }
+    }
+
+    private func pidsMatching(_ pattern: String) -> [Int32] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-f", pattern]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return [] }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (String(data: data, encoding: .utf8) ?? "")
+            .split(separator: "\n")
+            .compactMap { Int32($0.trimmingCharacters(in: .whitespaces)) }
+    }
+
+    /// 退出时把子进程一起带走
+    func terminateChildren() {
+        for m in mounts { m.terminateChildren() }
+    }
+
+    // MARK: - 周期
+
+    private func startTimer() {
+        timer?.invalidate()
+        let t = Timer(timeInterval: 20, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            for m in self.mounts { m.tick() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    // MARK: - 窗口与工具
+
+    func openSettingsWindow(newServer: Bool = false) {
+        SettingsWindowController.shared.show(model: self, startWithNew: newServer)
+    }
+
+    func openLog() { NSWorkspace.shared.open(logURL) }
+
+    func openLocalNetworkSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func appendLog(_ s: String) {
+        let line = "[\(ISO8601DateFormatter().string(from: Date()))] \(s)\n"
+        if let h = try? FileHandle(forWritingTo: logURL) {
+            h.seekToEndOfFile()
+            h.write(Data(line.utf8))
+            try? h.close()
+        }
+    }
+
+    // MARK: - 开机自启
+
+    private func setLaunchAtLogin(_ on: Bool) {
+        let plist = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/com.fourtftp.app.plist")
+        let label = "com.fourtftp.app"
+        if on {
+            let exec = Bundle.main.executablePath ?? ""
+            let content = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0">
+            <dict>
+                <key>Label</key><string>\(label)</string>
+                <key>ProgramArguments</key><array><string>\(exec)</string></array>
+                <key>RunAtLoad</key><true/>
+                <key>KeepAlive</key><false/>
+            </dict>
+            </plist>
+            """
+            try? FileManager.default.createDirectory(at: plist.deletingLastPathComponent(),
+                                                     withIntermediateDirectories: true)
+            try? content.write(to: plist, atomically: true, encoding: .utf8)
+            run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(label)"])
+            run("/bin/launchctl", ["bootstrap", "gui/\(getuid())", plist.path])
+        } else {
+            run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(label)"])
+            try? FileManager.default.removeItem(at: plist)
+        }
+    }
+
+    private func run(_ path: String, _ args: [String]) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        try? p.run()
+        p.waitUntilExit()
+    }
+}

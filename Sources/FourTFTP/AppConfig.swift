@@ -1,13 +1,19 @@
 import Foundation
 
-/// 服务器配置：保存在 ~/Library/Application Support/4T FTP/config.json（权限 600）
-/// 源码里不包含任何真实地址与凭据。
-struct AppConfig: Codable, Equatable {
+/// 一台服务器 = 一块磁盘
+struct ServerProfile: Codable, Identifiable, Equatable {
+    var id: UUID = UUID()
+    /// 用户给这块盘起的名字，同时决定它在访达里显示为「<名字>.local」
+    var name: String = ""
     var host: String = ""
     var port: Int = 22
     var username: String = ""
     var password: String = ""
     var remotePath: String = ""
+    /// 本地 WebDAV 端口（每台一个，自动分配）
+    var webdavPort: Int = 18099
+    /// 是否启用自动挂载
+    var enabled: Bool = true
 
     var isValid: Bool {
         !host.trimmingCharacters(in: .whitespaces).isEmpty
@@ -15,6 +21,31 @@ struct AppConfig: Codable, Equatable {
             && !username.trimmingCharacters(in: .whitespaces).isEmpty
             && !remotePath.trimmingCharacters(in: .whitespaces).isEmpty
     }
+
+    var displayName: String {
+        let n = name.trimmingCharacters(in: .whitespaces)
+        if !n.isEmpty { return n }
+        if !host.isEmpty { return host }
+        return "未命名"
+    }
+
+    /// 用作 mDNS 主机名的标签：去掉非法字符，中文保留
+    var slugBase: String {
+        var s = displayName
+        if s.lowercased().hasSuffix(".local") { s = String(s.dropLast(6)) }
+        let bad = CharacterSet(charactersIn: " /\\:*?\"<>|@#%^&()[]{}+=,;'`~\t\n\r")
+        s = s.components(separatedBy: bad).filter { !$0.isEmpty }.joined(separator: "-")
+        while s.contains("--") { s = s.replacingOccurrences(of: "--", with: "-") }
+        s = s.trimmingCharacters(in: CharacterSet(charactersIn: "-. "))
+        if s.isEmpty { s = "server" }
+        if s.count > 32 { s = String(s.prefix(32)) }
+        return s
+    }
+}
+
+/// 磁盘上的配置集合。旧版单服务器配置会自动迁移成一条记录。
+struct AppStore: Codable {
+    var servers: [ServerProfile] = []
 
     static var supportDir: URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -26,18 +57,43 @@ struct AppConfig: Codable, Equatable {
     static var fileURL: URL { supportDir.appendingPathComponent("config.json") }
     static var rcloneConfURL: URL { supportDir.appendingPathComponent("rclone.conf") }
 
-    static func load() -> AppConfig {
-        guard let data = try? Data(contentsOf: fileURL),
-              let cfg = try? JSONDecoder().decode(AppConfig.self, from: data) else {
-            return AppConfig()
+    /// 兼容旧版的单服务器格式
+    private struct LegacyConfig: Codable {
+        var host: String?
+        var port: Int?
+        var username: String?
+        var password: String?
+        var remotePath: String?
+    }
+
+    static func load() -> AppStore {
+        guard let data = try? Data(contentsOf: fileURL) else { return AppStore() }
+        if let store = try? JSONDecoder().decode(AppStore.self, from: data) {
+            return store
         }
-        return cfg
+        if let legacy = try? JSONDecoder().decode(LegacyConfig.self, from: data),
+           let h = legacy.host, !h.isEmpty {
+            var p = ServerProfile()
+            p.name = h
+            p.host = h
+            p.port = legacy.port ?? 22
+            p.username = legacy.username ?? ""
+            p.password = legacy.password ?? ""
+            p.remotePath = legacy.remotePath ?? ""
+            var store = AppStore()
+            store.servers = [p]
+            try? store.save()
+            return store
+        }
+        return AppStore()
     }
 
     func save() throws {
-        let data = try JSONEncoder().encode(self)
-        try data.write(to: AppConfig.fileURL, options: .atomic)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try enc.encode(self)
+        try data.write(to: AppStore.fileURL, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600],
-                                               ofItemAtPath: AppConfig.fileURL.path)
+                                               ofItemAtPath: AppStore.fileURL.path)
     }
 }

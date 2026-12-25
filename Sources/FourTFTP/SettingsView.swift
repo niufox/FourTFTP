@@ -5,82 +5,209 @@ final class SettingsWindowController {
     static let shared = SettingsWindowController()
     private var window: NSWindow?
 
-    func show(manager: MountManager) {
+    func show(model: AppModel, startWithNew: Bool) {
         if let w = window {
             w.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        let view = SettingsView(manager: manager) { [weak self] in self?.close() }
+        let view = SettingsView(model: model, startWithNew: startWithNew) { [weak self] in self?.close() }
         let hosting = NSHostingController(rootView: view)
         let w = NSWindow(contentViewController: hosting)
         w.title = "4T FTP 设置"
-        w.styleMask = [.titled, .closable]
+        w.styleMask = [.titled, .closable, .resizable]
         w.isReleasedWhenClosed = false
-        w.setContentSize(NSSize(width: 500, height: 430))
+        w.setContentSize(NSSize(width: 820, height: 520))
+        w.minSize = NSSize(width: 760, height: 480)
         w.center()
         window = w
         w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    func close() {
-        window?.close()
+    func close() { window?.close() }
+}
+
+// MARK: - 列表行
+
+struct ServerRow: View {
+    @ObservedObject var mount: ServerMount
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: mount.menuIcon)
+                .foregroundColor(mount.mounted ? .green : (mount.serverOK ? .secondary : .orange))
+                .frame(width: 16)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(mount.profile.displayName)
+                    .lineLimit(1)
+                Text(mount.statusShort)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+            Spacer()
+        }
+        .padding(.vertical, 2)
     }
 }
 
+// MARK: - 主界面
+
 struct SettingsView: View {
-    @ObservedObject var manager: MountManager
+    @ObservedObject var model: AppModel
     var onClose: () -> Void
 
-    @State private var host = ""
-    @State private var port = "22"
-    @State private var username = ""
-    @State private var password = ""
-    @State private var remotePath = ""
-    @State private var testResult: String = ""
+    @State private var selectedID: UUID?
+    @State private var draft = ServerProfile()
+    @State private var editingExisting = false
+    @State private var testResult = ""
     @State private var testing = false
+    @State private var didInit = false
+
+    init(model: AppModel, startWithNew: Bool, onClose: @escaping () -> Void) {
+        self.model = model
+        self.onClose = onClose
+        _selectedID = State(initialValue: startWithNew ? nil : model.mounts.first?.id)
+        _editingExisting = State(initialValue: !startWithNew)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        HStack(spacing: 0) {
+            sidebar
+            Divider()
+            detail
+        }
+        .frame(minWidth: 760, minHeight: 480)
+        .onAppear {
+            guard !didInit else { return }
+            didInit = true
+            if let id = selectedID {
+                load(id)
+            } else if let first = model.mounts.first {
+                selectedID = first.id
+                load(first.id)
+            } else {
+                newDraft()
+            }
+        }
+    }
 
-            Text("服务器连接")
-                .font(.headline)
+    // MARK: 左侧列表
+
+    private var sidebar: some View {
+        VStack(spacing: 0) {
+            if model.mounts.isEmpty {
+                VStack(spacing: 6) {
+                    Spacer()
+                    Image(systemName: "externaldrive.badge.plus")
+                        .font(.system(size: 22))
+                        .foregroundColor(.secondary)
+                    Text("还没有添加服务器")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+            } else {
+                List(selection: $selectedID) {
+                    ForEach(model.mounts) { m in
+                        ServerRow(mount: m)
+                            .tag(m.id as UUID?)
+                    }
+                }
+                .listStyle(.sidebar)
+                .onChange(of: selectedID) { newValue in
+                    if let id = newValue { load(id) }
+                }
+            }
+
+            Divider()
+            HStack(spacing: 6) {
+                Button {
+                    newDraft()
+                    selectedID = nil
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .help("添加服务器")
+
+                Button {
+                    deleteSelected()
+                } label: {
+                    Image(systemName: "minus")
+                }
+                .disabled(selectedID == nil)
+                .help("删除选中的服务器")
+
+                Spacer()
+            }
+            .buttonStyle(.borderless)
+            .padding(8)
+        }
+        .frame(width: 230)
+    }
+
+    // MARK: 右侧表单
+
+    private var detail: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(editingExisting ? "编辑服务器" : "添加服务器")
+                    .font(.headline)
+                Spacer()
+            }
 
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
                 GridRow {
-                    Text("地址").frame(width: 70, alignment: .trailing)
-                    TextField("服务器地址或域名", text: $host)
+                    label("名称")
+                    TextField("例如 4T 资料盘、办公室服务器", text: $draft.name)
                         .textFieldStyle(.roundedBorder)
-                        .frame(width: 300)
+                        .frame(width: 320)
                 }
                 GridRow {
-                    Text("端口").frame(width: 70, alignment: .trailing)
-                    TextField("22", text: $port)
+                    label("")
+                    Text("这个名字会成为访达里的卷名：\(volumePreview)")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                GridRow {
+                    label("地址")
+                    TextField("服务器地址或域名", text: $draft.host)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 320)
+                }
+                GridRow {
+                    label("端口")
+                    TextField("22", value: $draft.port, format: .number)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 100)
                 }
                 GridRow {
-                    Text("用户名").frame(width: 70, alignment: .trailing)
-                    TextField("登录账号", text: $username)
+                    label("用户名")
+                    TextField("登录账号", text: $draft.username)
                         .textFieldStyle(.roundedBorder)
-                        .frame(width: 300)
+                        .frame(width: 320)
                 }
                 GridRow {
-                    Text("密码").frame(width: 70, alignment: .trailing)
-                    SecureField("登录密码", text: $password)
+                    label("密码")
+                    SecureField("登录密码", text: $draft.password)
                         .textFieldStyle(.roundedBorder)
-                        .frame(width: 300)
+                        .frame(width: 320)
                 }
                 GridRow {
-                    Text("远程目录").frame(width: 70, alignment: .trailing)
-                    TextField("例如 /data/ftp（绝对路径）", text: $remotePath)
+                    label("远程目录")
+                    TextField("例如 /data/ftp（绝对路径）", text: $draft.remotePath)
                         .textFieldStyle(.roundedBorder)
-                        .frame(width: 300)
+                        .frame(width: 320)
+                }
+                GridRow {
+                    label("")
+                    Toggle("启用（自动挂载这块盘）", isOn: $draft.enabled)
+                        .toggleStyle(.checkbox)
                 }
             }
 
-            Text("密码仅保存在本机 ~/Library/Application Support/4T FTP/config.json（权限 600），不会上传到任何地方。")
+            Text("配置只保存在本机 ~/Library/Application Support/4T FTP/config.json（权限 600），不会上传到任何地方。")
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -89,7 +216,7 @@ struct SettingsView: View {
 
             HStack(spacing: 10) {
                 Button(testing ? "测试中…" : "测试连接") { testConnection() }
-                    .disabled(testing || host.isEmpty)
+                    .disabled(testing || draft.host.isEmpty)
                 Text(testResult)
                     .font(.caption)
                     .foregroundColor(testResult.hasPrefix("✓") ? .green : .secondary)
@@ -98,38 +225,92 @@ struct SettingsView: View {
             Divider()
 
             HStack {
+                if editingExisting {
+                    Button("删除这块盘…") { deleteSelected() }
+                        .foregroundColor(.red)
+                }
                 Spacer()
                 Button("取消") { onClose() }
                     .keyboardShortcut(.cancelAction)
-                Button("保存并重连") { save() }
+                Button(editingExisting ? "保存" : "添加并挂载") { save() }
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canSave)
             }
         }
         .padding(20)
-        .frame(width: 500, height: 430, alignment: .topLeading)
-        .onAppear {
-            let c = manager.config
-            host = c.host
-            port = String(c.port)
-            username = c.username
-            password = c.password
-            remotePath = c.remotePath
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private func label(_ s: String) -> some View {
+        Text(s)
+            .frame(width: 64, alignment: .trailing)
+            .foregroundColor(.secondary)
+    }
+
+    private var volumePreview: String {
+        let n = draft.name.trimmingCharacters(in: .whitespaces)
+        if n.isEmpty {
+            return "（留空则用服务器地址，建议自己起个名字）"
         }
+        return "「\(draft.slugBase).local」"
     }
 
     private var canSave: Bool {
-        !host.trimmingCharacters(in: .whitespaces).isEmpty
-            && Int(port) != nil
-            && !username.trimmingCharacters(in: .whitespaces).isEmpty
-            && !remotePath.trimmingCharacters(in: .whitespaces).isEmpty
+        var p = draft
+        p.name = p.name.trimmingCharacters(in: .whitespaces)
+        return p.isValid
+    }
+
+    // MARK: 动作
+
+    private func load(_ id: UUID) {
+        guard let m = model.mounts.first(where: { $0.id == id }) else { return }
+        draft = m.profile
+        editingExisting = true
+        testResult = ""
+    }
+
+    private func newDraft() {
+        var p = ServerProfile()
+        p.port = 22
+        draft = p
+        editingExisting = false
+        testResult = ""
+    }
+
+    private func save() {
+        var p = draft
+        p.host = p.host.trimmingCharacters(in: .whitespaces)
+        p.username = p.username.trimmingCharacters(in: .whitespaces)
+        p.remotePath = p.remotePath.trimmingCharacters(in: .whitespaces)
+        p.name = p.name.trimmingCharacters(in: .whitespaces)
+
+        if editingExisting {
+            model.updateServer(p)
+        } else {
+            model.addServer(p)
+            editingExisting = true
+        }
+        selectedID = p.id
+        testResult = "✓ 已保存，正在连接…"
+    }
+
+    private func deleteSelected() {
+        guard let id = selectedID else { return }
+        model.removeServer(id: id)
+        selectedID = nil
+        newDraft()
+        if let first = model.mounts.first {
+            selectedID = first.id
+            load(first.id)
+        }
     }
 
     private func testConnection() {
         testing = true
         testResult = ""
-        let h = host.trimmingCharacters(in: .whitespaces)
-        let p = Int(port) ?? 22
+        let h = draft.host.trimmingCharacters(in: .whitespaces)
+        let p = draft.port
         DispatchQueue.global().async {
             let ok = Self.probe(h, p)
             DispatchQueue.main.async {
@@ -153,17 +334,5 @@ struct SettingsView: View {
         do { try p.run() } catch { return false }
         p.waitUntilExit()
         return p.terminationStatus == 0
-    }
-
-    private func save() {
-        var c = AppConfig()
-        c.host = host.trimmingCharacters(in: .whitespaces)
-        c.port = Int(port) ?? 22
-        c.username = username.trimmingCharacters(in: .whitespaces)
-        c.password = password
-        c.remotePath = remotePath.trimmingCharacters(in: .whitespaces)
-        if manager.apply(config: c) {
-            onClose()
-        }
     }
 }

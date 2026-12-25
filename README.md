@@ -1,25 +1,27 @@
 # FourTFTP
 
-A tiny macOS menu bar app that mounts a remote directory over **SFTP** as a **local disk**, and keeps it alive across network switches, sleep/wake and reconnects.
+A tiny macOS menu bar app that mounts **multiple remote SFTP directories as local disks**, each with its own name, and keeps them alive across network switches, sleep/wake and reconnects.
 
-> 一个 macOS 菜单栏小工具：把任意服务器上的目录（SFTP）挂成本机磁盘，切换网络、休眠唤醒后自动重连，读写体验接近本地盘。
+> 一个 macOS 菜单栏小工具：把任意多台服务器上的目录（SFTP）挂成本机磁盘，每块盘可以用你自己起的名字，切换网络、休眠唤醒后自动重连，读写体验接近本地盘。
 
 ---
 
 ## 特性
 
+- **多服务器**：想加几台加几台，每台一块独立磁盘，各自独立重连、互不影响
+- **盘名自定义**：设置里起的名字就是访达里的卷名，支持中文（显示为 `名字.local`）
 - **菜单栏常驻**，无 Dock 图标，不占屏幕
 - **挂载即磁盘**：挂载点出现在访达，任意 App 可直接打开 / 编辑 / 保存
-- **自动自愈**：每 20 秒检查服务器、本地服务、挂载状态，断线自动重连、断网超过 2 分钟主动卸载避免访达卡死
+- **自动自愈**：每 20 秒检查服务器、本地服务、挂载状态；断线自动重连，断网超过 2 分钟主动卸载避免访达卡死
 - **写入不阻塞**：先落本地缓存立刻返回，后台整文件上传，断网自动续传
-- **多并发传输**：内置 8 并发流，千兆内网实测 100MB 约 4 秒
-- **图形化设置**：服务器地址 / 端口 / 账号 / 密码 / 远程目录，带连通性测试
+- **多并发传输**：单盘内置 8 并发流，千兆内网实测 100MB 约 4 秒
+- **图形化设置**：列表 + 表单，可增删改、改名、单独启停、测试连通性
 - **开机自启**（可选）
 - **不装内核扩展**、不改系统安全设置、不需要 root
 
 ## 界面
 
-<img width="500" src="docs/settings.png" alt="设置窗口">
+<img width="520" src="docs/settings.png" alt="设置窗口">
 
 ## 工作原理
 
@@ -27,13 +29,23 @@ A tiny macOS menu bar app that mounts a remote directory over **SFTP** as a **lo
 访达 / 任意 App
       │  WebDAV（macOS 原生 webdavfs，用户态，无驱动）
       ▼
-本地 rclone serve webdav（127.0.0.1）
+每台服务器一个本地 rclone serve webdav（127.0.0.1，独立端口）
       │  SFTP（可配置并发）
       ▼
 远程服务器:22  /path/to/dir
 ```
 
-macOS 自带的 WebDAV 客户端负责“文件系统”这一层，rclone 负责协议转换与缓存。因此不需要 macFUSE、不需要内核扩展、不需要降低系统安全性。
+macOS 自带的 WebDAV 客户端负责"文件系统"这一层，rclone 负责协议转换与缓存。因此不需要 macFUSE、不需要内核扩展、不需要降低系统安全性。
+
+### 多块盘为什么能用不同的名字
+
+webdavfs 的卷名取自 URL 的主机名，挂载点固定是 `/Volumes/<主机名>`，普通用户无法指定挂载点。所以每台服务器会被分配一个唯一的本地 mDNS 主机名：
+
+```
+dns-sd -P <名字> _http._tcp local <端口> <名字>.local 127.0.0.1
+```
+
+这个主机名指向 `127.0.0.1`，只在本机可见，由系统自带的 `dns-sd` 注册，**不需要 root、不需要改 /etc/hosts**。于是每块盘挂到 `/Volumes/<名字>.local`；名字重复时自动加 `-2` 后缀，互不干扰。桌面会另外生成一个同名快捷方式指向挂载点。
 
 ## 环境要求
 
@@ -59,31 +71,39 @@ INSTALL_DIR=~ ./build.sh
 
 ## 使用
 
-1. 首次启动会自动弹出设置窗口，填服务器地址、端口、账号、密码、远程绝对路径
-2. 保存后自动连接并挂载，桌面会出现 `4T-FTP盘` 别名
-3. 之后可在菜单栏图标里随时：
-   - 打开磁盘 / 挂载 / 卸载 / 立即重连
-   - 开关自动重连、开机自启
-   - 修改设置、查看日志
+1. 首次启动自动弹出设置窗口（没有服务器时）；之后随时从菜单栏「设置…」进入
+2. 点左下角 `+` 添加服务器：填名称、地址、端口、账号、密码、远程绝对路径
+3. 点「添加并挂载」，几秒后访达里出现一块以你命名的新磁盘
+4. 想改名字：选中服务器 → 改名 → 保存，磁盘会以新名字重新挂载
+
+也可以带参数直接打开设置：
+
+```bash
+open -a "/Applications/4T FTP.app" --args --settings
+```
 
 ### 菜单栏图标含义
 
 | 图标 | 含义 |
 |---|---|
-| 实心硬盘 | 已挂载，正常 |
+| 实心硬盘 | 至少一块盘已挂载 |
 | 硬盘带叉 | 服务就绪但未挂载 |
-| 硬盘带问号 | 未配置，或服务器不可达 |
+| 硬盘带问号 | 未配置，或全部服务器都不可达 |
+
+### 如果看不到菜单栏图标
+
+macOS 会在菜单栏空间不足时把图标收进左侧的 `≪` 折叠区。点 `≪` 能看到所有隐藏图标；**按住 Command 拖动图标**可以把它固定到常用位置，本 App 会记住这个位置。
 
 ## 配置文件
 
 配置保存在本机，**不进仓库**：
 
 ```
-~/Library/Application Support/4T FTP/config.json   (600)
-~/Library/Application Support/4T FTP/rclone.conf   (600，运行时生成，密码以 rclone obscured 形式存放)
+~/Library/Application Support/4T FTP/config.json   (600，所有服务器；旧版单服务器配置会自动迁移)
+~/Library/Application Support/4T FTP/rclone.conf   (600，运行时生成，每台服务器一段，密码以 rclone obscured 形式存放)
 ```
 
-日志：`~/Library/Logs/4tftp-app.log`（只记录状态变化）
+日志：`~/Library/Logs/4tftp-app.log`（只记录状态变化，带服务器名前缀）
 
 > 说明：`config.json` 中的密码为明文，仅本机用户可读。生产环境建议改用 SSH 密钥登录（rclone 支持，可在 `rclone.conf` 中改为 `key_file`）。
 
@@ -91,13 +111,15 @@ INSTALL_DIR=~ ./build.sh
 
 1. 上传是异步的，落盘到服务器有秒级到十几秒延迟（大文件看体积和带宽），断网不会丢
 2. macOS 会在 WebDAV 卷上生成 `._*` 资源分支文件，App 每 5 分钟自动清理
-3. 挂载点固定为 `/Volumes/<回环地址>`，卷名跟随 URL 主机名，不易自定义
-4. 海量小文件目录（几万个文件）的列目录速度受 WebDAV 协议限制
+3. 卷名固定带 `.local` 后缀（mDNS 域名的技术限制）
+4. 服务器离线时本地 WebDAV 服务不会监听端口，图标显示为问号，属正常
+5. 海量小文件目录（几万个文件）的列目录速度受 WebDAV 协议限制
 
 ## 安全
 
 - 仓库中**不含**任何服务器地址、账号、密码
 - 传输走 SFTP（SSH 加密），本地 WebDAV 只监听 `127.0.0.1`
+- mDNS 名只在本机解析，不对外广播服务内容
 - 不收集任何遥测
 
 ## License
