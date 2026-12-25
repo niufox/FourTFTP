@@ -17,6 +17,10 @@ A tiny macOS menu bar app that mounts a remote directory over **SFTP** as a **lo
 - **开机自启**（可选）
 - **不装内核扩展**、不改系统安全设置、不需要 root
 
+## 界面
+
+<img width="500" src="docs/settings.png" alt="设置窗口">
+
 ## 工作原理
 
 ```
