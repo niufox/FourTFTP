@@ -48,9 +48,9 @@ final class AppModel: ObservableObject {
     var configured: Bool { !store.servers.isEmpty }
 
     var summary: String {
-        if mounts.isEmpty { return "未添加服务器" }
+        if mounts.isEmpty { return L("未添加服务器") }
         let on = mounts.filter { $0.mounted }.count
-        return "\(on)/\(mounts.count) 块盘已挂载"
+        return LF("%d/%d 块盘已挂载", on, mounts.count)
     }
 
     var menuBarSymbol: String {

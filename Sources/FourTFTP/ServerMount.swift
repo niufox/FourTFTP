@@ -11,7 +11,7 @@ final class ServerMount: ObservableObject, Identifiable {
     @Published private(set) var serverOK = false
     @Published private(set) var localOK = false
     @Published private(set) var mounted = false
-    @Published private(set) var message = "待启动"
+    @Published private(set) var message = L("待启动")
 
     private let queue: DispatchQueue
     private let remoteName: String
@@ -59,11 +59,11 @@ final class ServerMount: ObservableObject, Identifiable {
     }
 
     var statusShort: String {
-        if !profile.enabled { return "已停用" }
-        if mounted && serverOK { return "已挂载" }
-        if !serverOK { return "离线" }
-        if localOK { return "服务就绪" }
-        return "未挂载"
+        if !profile.enabled { return L("已停用") }
+        if mounted && serverOK { return L("已挂载") }
+        if !serverOK { return L("离线") }
+        if localOK { return L("服务就绪") }
+        return L("未挂载")
     }
 
     /// 桌面快捷方式指向挂载点，用户看到的是自己起的名字
@@ -76,7 +76,7 @@ final class ServerMount: ObservableObject, Identifiable {
 
     func start() {
         guard profile.enabled, profile.isValid else {
-            publish { self.message = self.profile.enabled ? "配置不完整" : "已停用" }
+            publish { self.message = self.profile.enabled ? L("配置不完整") : L("已停用") }
             return
         }
         started = true
@@ -86,7 +86,7 @@ final class ServerMount: ObservableObject, Identifiable {
             let ok = self?.doMount() ?? false
             self?.publish {
                 self?.mounted = ok
-                self?.message = ok ? "已挂载" : "等待挂载"
+                self?.message = ok ? L("已挂载") : L("等待挂载")
             }
         }
     }
@@ -98,7 +98,7 @@ final class ServerMount: ObservableObject, Identifiable {
             if unmount { self.performUmount() }
             self.stopDaemon()
             self.removeDesktopAlias()
-            self.publish { self.mounted = false; self.message = "已停止" }
+            self.publish { self.mounted = false; self.message = L("已停止") }
         }
     }
 
@@ -115,7 +115,7 @@ final class ServerMount: ObservableObject, Identifiable {
             self.stopDaemon()
             self.removeDesktopAlias()
         }
-        publish { self.mounted = false; self.message = "已停止" }
+        publish { self.mounted = false; self.message = L("已停止") }
     }
 
     /// 配置变更后重启这一台
@@ -129,7 +129,7 @@ final class ServerMount: ObservableObject, Identifiable {
             self.publish {
                 self.profile = new
                 self.slug = newSlug
-                self.message = "配置已更新，正在重连…"
+                self.message = L("配置已更新，正在重连…")
             }
             if oldName != new.displayName {
                 let old = FileManager.default.homeDirectoryForCurrentUser
@@ -148,10 +148,10 @@ final class ServerMount: ObservableObject, Identifiable {
                 let ok = self.doMount()
                 self.publish {
                     self.mounted = ok
-                    self.message = ok ? "配置已生效，已挂载" : "配置已生效，等待挂载"
+                    self.message = ok ? L("配置已生效，已挂载") : L("配置已生效，等待挂载")
                 }
             } else {
-                self.publish { self.mounted = false; self.message = "已停用" }
+                self.publish { self.mounted = false; self.message = L("已停用") }
             }
         }
     }
@@ -176,13 +176,13 @@ final class ServerMount: ObservableObject, Identifiable {
                 self.publish {
                     self.serverOK = false
                     self.mounted = isMounted
-                    self.message = "服务器不可达（第 \(self.offlineTicks) 次）"
+                    self.message = LF("服务器不可达（第 %d 次）", self.offlineTicks)
                 }
                 if self.offlineTicks >= 6 && isMounted {
                     self.performUmount()
                     self.publish {
                         self.mounted = false
-                        self.message = "断网超 2 分钟，已卸载避免卡死"
+                        self.message = L("断网超 2 分钟，已卸载避免卡死")
                     }
                     self.offlineTicks = 0
                 }
@@ -194,8 +194,7 @@ final class ServerMount: ObservableObject, Identifiable {
             var local = self.isDaemonUp()
             if !local {
                 self.startDaemon()
-                Thread.sleep(forTimeInterval: 1.5)
-                local = self.isDaemonUp()
+                local = self.waitDaemon(timeout: 6)
             }
             self.publish { self.localOK = local; self.mounted = self.isVolumeMounted() }
 
@@ -203,10 +202,10 @@ final class ServerMount: ObservableObject, Identifiable {
                 let ok = self.doMount()
                 self.publish {
                     self.mounted = ok
-                    self.message = ok ? "已自动挂载" : "自动挂载失败"
+                    self.message = ok ? L("已自动挂载") : L("自动挂载失败")
                 }
             } else if self.isVolumeMounted() {
-                self.publish { self.mounted = true; self.message = "正常" }
+                self.publish { self.mounted = true; self.message = L("正常") }
             }
 
             if self.tickCount % 15 == 0 { self.cleanupJunk() }
@@ -217,7 +216,7 @@ final class ServerMount: ObservableObject, Identifiable {
 
     func reconnect() {
         guard profile.enabled else { return }
-        publish { self.message = "正在重连…" }
+        publish { self.message = L("正在重连…") }
         queue.async { [weak self] in
             guard let self = self else { return }
             self.stopDaemon()
@@ -225,13 +224,13 @@ final class ServerMount: ObservableObject, Identifiable {
             self.performUmount()
             Thread.sleep(forTimeInterval: 0.4)
             self.startDaemon()
-            Thread.sleep(forTimeInterval: 1.5)
+            _ = self.waitDaemon(timeout: 6)
             let ok = self.doMount()
             self.publish {
                 self.mounted = ok
                 self.localOK = self.isDaemonUp()
                 self.serverOK = self.probeTCP(self.profile.host, UInt16(self.profile.port), timeout: 3)
-                self.message = ok ? "重连完成" : "重连失败"
+                self.message = ok ? L("重连完成") : L("重连失败")
             }
         }
     }
@@ -241,14 +240,14 @@ final class ServerMount: ObservableObject, Identifiable {
             guard let self = self else { return }
             if self.isVolumeMounted() {
                 self.performUmount()
-                self.publish { self.mounted = false; self.message = "已卸载" }
+                self.publish { self.mounted = false; self.message = L("已卸载") }
             } else {
                 if !self.isDaemonUp() {
                     self.startDaemon()
-                    Thread.sleep(forTimeInterval: 1.5)
+                    _ = self.waitDaemon(timeout: 6)
                 }
                 let ok = self.doMount()
-                self.publish { self.mounted = ok; self.message = ok ? "已挂载" : "挂载失败" }
+                self.publish { self.mounted = ok; self.message = ok ? L("已挂载") : L("挂载失败") }
             }
         }
     }
@@ -299,7 +298,7 @@ final class ServerMount: ObservableObject, Identifiable {
             appendLog("rclone 启动 pid=\(p.processIdentifier) port=\(profile.webdavPort)")
         } catch {
             appendLog("rclone 启动失败: \(error)")
-            publish { self.message = "本地服务启动失败" }
+            publish { self.message = L("本地服务启动失败") }
         }
     }
 
@@ -313,6 +312,17 @@ final class ServerMount: ObservableObject, Identifiable {
 
     private func isDaemonUp() -> Bool {
         probeTCP("127.0.0.1", UInt16(profile.webdavPort), timeout: 1.5)
+    }
+
+    /// 等本地 WebDAV 端口就绪（rclone 首次连 SFTP 需要握手时间）
+    private func waitDaemon(timeout: TimeInterval) -> Bool {
+        if isDaemonUp() { return true }
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.4)
+            if isDaemonUp() { return true }
+        }
+        return false
     }
 
     // MARK: - 挂载 / 卸载
@@ -335,8 +345,8 @@ final class ServerMount: ObservableObject, Identifiable {
             makeDesktopAlias()
             return true
         }
-        guard isDaemonUp() else {
-            appendLog("挂载跳过：本地 WebDAV 端口未就绪")
+        guard waitDaemon(timeout: 10) else {
+            appendLog("挂载跳过：本地 WebDAV 端口 10 秒内未就绪")
             return false
         }
         let fm = FileManager.default

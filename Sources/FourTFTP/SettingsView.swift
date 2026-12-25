@@ -14,7 +14,7 @@ final class SettingsWindowController {
         let view = SettingsView(model: model, startWithNew: startWithNew) { [weak self] in self?.close() }
         let hosting = NSHostingController(rootView: view)
         let w = NSWindow(contentViewController: hosting)
-        w.title = "4T FTP 设置"
+        w.title = L("4T FTP 设置")
         w.styleMask = [.titled, .closable, .resizable]
         w.isReleasedWhenClosed = false
         w.setContentSize(NSSize(width: 820, height: 520))
@@ -63,6 +63,7 @@ struct SettingsView: View {
     @State private var testResult = ""
     @State private var testing = false
     @State private var didInit = false
+    @State private var langChoice: AppLang = L10n.shared.setting
 
     init(model: AppModel, startWithNew: Bool, onClose: @escaping () -> Void) {
         self.model = model
@@ -81,6 +82,7 @@ struct SettingsView: View {
         .onAppear {
             guard !didInit else { return }
             didInit = true
+            langChoice = L10n.shared.setting
             if let id = selectedID {
                 load(id)
             } else if let first = model.mounts.first {
@@ -102,7 +104,7 @@ struct SettingsView: View {
                     Image(systemName: "externaldrive.badge.plus")
                         .font(.system(size: 22))
                         .foregroundColor(.secondary)
-                    Text("还没有添加服务器")
+                    Text(L("还没有添加服务器"))
                         .font(.caption)
                         .foregroundColor(.secondary)
                     Spacer()
@@ -129,7 +131,7 @@ struct SettingsView: View {
                 } label: {
                     Image(systemName: "plus")
                 }
-                .help("添加服务器")
+                .help(L("添加服务器"))
 
                 Button {
                     deleteSelected()
@@ -137,12 +139,36 @@ struct SettingsView: View {
                     Image(systemName: "minus")
                 }
                 .disabled(selectedID == nil)
-                .help("删除选中的服务器")
+                .help(L("删除选中的服务器"))
 
                 Spacer()
             }
             .buttonStyle(.borderless)
             .padding(8)
+
+            Divider()
+            HStack(spacing: 6) {
+                Text(L("语言"))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Spacer()
+                Picker("", selection: $langChoice) {
+                    ForEach(AppLang.allCases) { l in
+                        Text(l.label).tag(l)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 118)
+                .onChange(of: langChoice) { v in
+                    if v != L10n.shared.setting {
+                        L10n.shared.setting = v
+                        relaunchApp()
+                    }
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
         }
         .frame(width: 230)
     }
@@ -152,62 +178,62 @@ struct SettingsView: View {
     private var detail: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(editingExisting ? "编辑服务器" : "添加服务器")
+                Text(editingExisting ? L("编辑服务器") : L("添加服务器"))
                     .font(.headline)
                 Spacer()
             }
 
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
                 GridRow {
-                    label("名称")
-                    TextField("例如 4T 资料盘、办公室服务器", text: $draft.name)
+                    label(L("名称"))
+                    TextField(L("例如 4T 资料盘、办公室服务器"), text: $draft.name)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 320)
                 }
                 GridRow {
                     label("")
-                    Text("这个名字会成为访达里的卷名：\(volumePreview)")
+                    Text(LF("这个名字会成为访达里的卷名：%@", volumePreview))
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
                 GridRow {
-                    label("地址")
-                    TextField("服务器地址或域名", text: $draft.host)
+                    label(L("地址"))
+                    TextField(L("服务器地址或域名"), text: $draft.host)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 320)
                 }
                 GridRow {
-                    label("端口")
+                    label(L("端口"))
                     TextField("22", value: $draft.port, format: .number)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 100)
                 }
                 GridRow {
-                    label("用户名")
-                    TextField("登录账号", text: $draft.username)
+                    label(L("用户名"))
+                    TextField(L("登录账号"), text: $draft.username)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 320)
                 }
                 GridRow {
-                    label("密码")
-                    SecureField("登录密码", text: $draft.password)
+                    label(L("密码"))
+                    SecureField(L("登录密码"), text: $draft.password)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 320)
                 }
                 GridRow {
-                    label("远程目录")
-                    TextField("例如 /data/ftp（绝对路径）", text: $draft.remotePath)
+                    label(L("远程目录"))
+                    TextField(L("例如 /data/ftp（绝对路径）"), text: $draft.remotePath)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 320)
                 }
                 GridRow {
                     label("")
-                    Toggle("启用（自动挂载这块盘）", isOn: $draft.enabled)
+                    Toggle(L("启用（自动挂载这块盘）"), isOn: $draft.enabled)
                         .toggleStyle(.checkbox)
                 }
             }
 
-            Text("配置只保存在本机 ~/Library/Application Support/4T FTP/config.json（权限 600），不会上传到任何地方。")
+            Text(L("配置只保存在本机 ~/Library/Application Support/4T FTP/config.json（权限 600），不会上传到任何地方。"))
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -215,7 +241,7 @@ struct SettingsView: View {
             Spacer(minLength: 0)
 
             HStack(spacing: 10) {
-                Button(testing ? "测试中…" : "测试连接") { testConnection() }
+                Button(testing ? L("测试中…") : L("测试连接")) { testConnection() }
                     .disabled(testing || draft.host.isEmpty)
                 Text(testResult)
                     .font(.caption)
@@ -226,13 +252,13 @@ struct SettingsView: View {
 
             HStack {
                 if editingExisting {
-                    Button("删除这块盘…") { deleteSelected() }
+                    Button(L("删除这块盘…")) { deleteSelected() }
                         .foregroundColor(.red)
                 }
                 Spacer()
-                Button("取消") { onClose() }
+                Button(L("取消")) { onClose() }
                     .keyboardShortcut(.cancelAction)
-                Button(editingExisting ? "保存" : "添加并挂载") { save() }
+                Button(editingExisting ? L("保存") : L("添加并挂载")) { save() }
                     .keyboardShortcut(.defaultAction)
                     .disabled(!canSave)
             }
@@ -250,9 +276,9 @@ struct SettingsView: View {
     private var volumePreview: String {
         let n = draft.name.trimmingCharacters(in: .whitespaces)
         if n.isEmpty {
-            return "（留空则用服务器地址，建议自己起个名字）"
+            return L("（留空则用服务器地址，建议自己起个名字）")
         }
-        return "「\(draft.displayName)」，挂载在 ~/Mounts 并出现在桌面"
+        return LF("「%@」，挂载在 ~/Mounts 并出现在桌面", draft.displayName)
     }
 
     private var canSave: Bool {
@@ -292,7 +318,7 @@ struct SettingsView: View {
             editingExisting = true
         }
         selectedID = p.id
-        testResult = "✓ 已保存，正在连接…"
+        testResult = L("✓ 已保存，正在连接…")
     }
 
     private func deleteSelected() {
@@ -306,6 +332,20 @@ struct SettingsView: View {
         }
     }
 
+    /// 切换语言后自动重启，让菜单栏与窗口全部用新语言重建
+    private func relaunchApp() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            p.arguments = ["-n", Bundle.main.bundleURL.path]
+            do {
+                try p.run()
+                p.waitUntilExit()
+            } catch {}
+            NSApp.terminate(nil)
+        }
+    }
+
     private func testConnection() {
         testing = true
         testResult = ""
@@ -315,7 +355,7 @@ struct SettingsView: View {
             let ok = Self.probe(h, p)
             DispatchQueue.main.async {
                 testing = false
-                testResult = ok ? "✓ 端口可达" : "✗ 连不上，检查地址/端口/网络"
+                testResult = ok ? L("✓ 端口可达") : L("✗ 连不上，检查地址/端口/网络")
             }
         }
     }

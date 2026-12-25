@@ -100,7 +100,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
 
         if model.mounts.isEmpty {
-            let empty = NSMenuItem(title: "还没有添加服务器", action: nil, keyEquivalent: "")
+            let empty = NSMenuItem(title: L("还没有添加服务器"), action: nil, keyEquivalent: "")
             empty.isEnabled = false
             menu.addItem(empty)
         } else {
@@ -112,31 +112,31 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                 sub.autoenablesItems = false
                 sub.addItem(disabled(m.message))
                 sub.addItem(.separator())
-                sub.addItem(action("打开磁盘", "open", m, enabled: m.mounted))
-                sub.addItem(action(m.mounted ? "卸载" : "挂载", "toggle", m, enabled: m.profile.enabled))
-                sub.addItem(action("立即重连", "reconnect", m, enabled: m.profile.enabled))
+                sub.addItem(action(L("打开磁盘"), "open", m, enabled: m.mounted))
+                sub.addItem(action(m.mounted ? L("卸载") : L("挂载"), "toggle", m, enabled: m.profile.enabled))
+                sub.addItem(action(L("立即重连"), "reconnect", m, enabled: m.profile.enabled))
                 sub.addItem(.separator())
-                sub.addItem(action("编辑…", "edit", m))
-                sub.addItem(action("移除", "remove", m))
+                sub.addItem(action(L("编辑…"), "edit", m))
+                sub.addItem(action(L("移除"), "remove", m))
                 parent.submenu = sub
                 menu.addItem(parent)
             }
         }
 
         menu.addItem(.separator())
-        menu.addItem(action("添加服务器…", "addserver", nil))
-        menu.addItem(action("全部重连", "reconnectall", nil, enabled: !model.mounts.isEmpty))
+        menu.addItem(action(L("添加服务器…"), "addserver", nil))
+        menu.addItem(action(L("全部重连"), "reconnectall", nil, enabled: !model.mounts.isEmpty))
 
         menu.addItem(.separator())
-        let login = NSMenuItem(title: "开机自启", action: #selector(toggleLogin), keyEquivalent: "")
+        let login = NSMenuItem(title: L("开机自启"), action: #selector(toggleLogin), keyEquivalent: "")
         login.target = self
         login.state = model.launchAtLogin ? .on : .off
         menu.addItem(login)
 
         menu.addItem(.separator())
-        menu.addItem(action("设置…", "settings", nil))
-        menu.addItem(action("查看日志", "log", nil))
-        menu.addItem(action("退出", "quit", nil))
+        menu.addItem(action(L("设置…"), "settings", nil))
+        menu.addItem(action(L("查看日志"), "log", nil))
+        menu.addItem(action(L("退出"), "quit", nil))
     }
 
     private func disabled(_ title: String) -> NSMenuItem {

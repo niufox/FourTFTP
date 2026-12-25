@@ -20,6 +20,7 @@ A tiny macOS menu bar app that mounts **multiple remote SFTP directories as loca
 - **Non-blocking writes** — data is written to a local cache and returned immediately, uploaded in the background, resumed after a disconnect
 - **Parallel transfers** — 8 concurrent streams per disk; ~100 MB in about 4 s on gigabit LAN
 - **Graphical settings** — list + form, add/remove/edit/rename, enable each server separately, test connectivity
+- **Trilingual UI** — Simplified Chinese / English / Russian, switchable in Settings, follows the system by default
 - **Launch at login** (optional)
 - **No kernel extension**, no security downgrade, no root required
 
@@ -82,6 +83,7 @@ Output: `/Applications/4T FTP.app` (ad-hoc signed — fine locally; use a Develo
 3. Press Add & Mount — a disk named by you appears on the Desktop in a few seconds
 4. To rename: select the server, change the name, save — the disk remounts under the new name
 5. To pin it in the Finder sidebar: drag the Desktop disk icon into the sidebar
+6. To change the UI language: use the Language menu at the bottom of the settings sidebar; the app restarts automatically
 
 Open settings directly:
 
