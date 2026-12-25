@@ -200,6 +200,7 @@ final class MountManager: ObservableObject {
     }
 
     func openSettingsWindow() {
+        appendLog("openSettingsWindow called, configured=\(configured)")
         SettingsWindowController.shared.show(manager: self)
     }
 

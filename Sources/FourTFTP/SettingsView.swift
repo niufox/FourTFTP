@@ -85,6 +85,8 @@ struct SettingsView: View {
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            Spacer(minLength: 0)
+
             HStack(spacing: 10) {
                 Button(testing ? "测试中…" : "测试连接") { testConnection() }
                     .disabled(testing || host.isEmpty)
