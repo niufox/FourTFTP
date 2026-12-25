@@ -3,7 +3,7 @@ import Foundation
 /// 一台服务器 = 一块磁盘
 struct ServerProfile: Codable, Identifiable, Equatable {
     var id: UUID = UUID()
-    /// 用户给这块盘起的名字，同时决定它在访达里显示为「<名字>.local」
+    /// 用户给这块盘起的名字，同时作为挂载卷名与桌面快捷方式名称
     var name: String = ""
     var host: String = ""
     var port: Int = 22
@@ -29,7 +29,7 @@ struct ServerProfile: Codable, Identifiable, Equatable {
         return "未命名"
     }
 
-    /// 用作 mDNS 主机名的标签：去掉非法字符，中文保留
+    /// 用作本地挂载目录名：去掉非法字符，中文保留
     var slugBase: String {
         var s = displayName
         if s.lowercased().hasSuffix(".local") { s = String(s.dropLast(6)) }

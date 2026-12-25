@@ -252,7 +252,7 @@ struct SettingsView: View {
         if n.isEmpty {
             return "（留空则用服务器地址，建议自己起个名字）"
         }
-        return "「\(draft.slugBase).local」"
+        return "「\(draft.displayName)」，挂载在 ~/Mounts 并出现在桌面"
     }
 
     private var canSave: Bool {

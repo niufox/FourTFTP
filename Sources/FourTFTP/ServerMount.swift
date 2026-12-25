@@ -1,7 +1,7 @@
 import Foundation
 import AppKit
 
-/// 一台服务器对应一个实例：rclone 守护进程 + mDNS 名 + WebDAV 挂载点
+/// 一台服务器对应一个实例：rclone WebDAV 守护 + 本地挂载点
 final class ServerMount: ObservableObject, Identifiable {
 
     let id: UUID
@@ -13,9 +13,6 @@ final class ServerMount: ObservableObject, Identifiable {
     @Published private(set) var mounted = false
     @Published private(set) var message = "待启动"
 
-    static let localUser = "ftp"
-    static let localPass = "ftp"
-
     private let queue: DispatchQueue
     private let remoteName: String
     private let confURL: URL
@@ -23,7 +20,6 @@ final class ServerMount: ObservableObject, Identifiable {
     private let logURL: URL
 
     private var rcloneProc: Process?
-    private var dnsProc: Process?
     private var checking = false
     private var offlineTicks = 0
     private var tickCount = 0
@@ -44,8 +40,15 @@ final class ServerMount: ObservableObject, Identifiable {
 
     // MARK: - 派生属性
 
-    var mountPoint: String { "/Volumes/\(slug).local" }
-    var mountURLString: String { "http://ftp:ftp@\(slug).local:\(profile.webdavPort)/" }
+    /// 所有卷统一挂在 ~/Mounts 下（普通用户有写权限，挂载不需要 root）
+    static var mountsRoot: String {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Mounts").path
+    }
+
+    var mountPoint: String { "\(Self.mountsRoot)/\(slug)" }
+    /// 本机回环上的 WebDAV 地址，挂载源
+    var mountURLString: String { "http://127.0.0.1:\(profile.webdavPort)/" }
     var remoteSpec: String { "\(remoteName):\(profile.remotePath)" }
 
     var menuIcon: String {
@@ -63,7 +66,7 @@ final class ServerMount: ObservableObject, Identifiable {
         return "未挂载"
     }
 
-    /// 桌面别名指向挂载点，用户看到的是自己起的名字
+    /// 桌面快捷方式指向挂载点，用户看到的是自己起的名字
     var desktopAlias: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Desktop/\(profile.displayName)")
@@ -78,9 +81,8 @@ final class ServerMount: ObservableObject, Identifiable {
         }
         started = true
         queue.async { [weak self] in
-            self?.startDNS()
             self?.startDaemon()
-            Thread.sleep(forTimeInterval: 2.5)
+            Thread.sleep(forTimeInterval: 1.5)
             let ok = self?.doMount() ?? false
             self?.publish {
                 self?.mounted = ok
@@ -95,16 +97,14 @@ final class ServerMount: ObservableObject, Identifiable {
             guard let self = self else { return }
             if unmount { self.performUmount() }
             self.stopDaemon()
-            self.stopDNS()
             self.removeDesktopAlias()
             self.publish { self.mounted = false; self.message = "已停止" }
         }
     }
 
-    /// 退出时快速收尾（不做卸载，避免卡住）
+    /// 退出时快速收尾
     func terminateChildren() {
         rcloneProc?.terminate()
-        dnsProc?.terminate()
     }
 
     /// 阻塞式收尾：卸载 → 停服务 → 清别名（删除服务器时用，勿在主线程调用）
@@ -113,7 +113,6 @@ final class ServerMount: ObservableObject, Identifiable {
         queue.sync {
             self.performUmount()
             self.stopDaemon()
-            self.stopDNS()
             self.removeDesktopAlias()
         }
         publish { self.mounted = false; self.message = "已停止" }
@@ -127,29 +126,25 @@ final class ServerMount: ObservableObject, Identifiable {
             guard let self = self else { return }
             self.performUmount()
             self.stopDaemon()
-            self.stopDNS()
             self.publish {
                 self.profile = new
                 self.slug = newSlug
                 self.message = "配置已更新，正在重连…"
             }
             if oldName != new.displayName {
-                // 清掉旧桌面别名
                 let old = FileManager.default.homeDirectoryForCurrentUser
                     .appendingPathComponent("Desktop/\(oldName)")
                 Self.removeAlias(at: old)
             }
             if oldSlug != newSlug {
-                let oldMount = "/Volumes/\(oldSlug).local"
-                Self.forceUnmount(path: oldMount)
+                Self.forceUnmount(path: "\(Self.mountsRoot)/\(oldSlug)")
             }
             self.offlineTicks = 0
             self.lastStateKey = ""
             if new.enabled {
                 self.started = true
-                self.startDNS()
                 self.startDaemon()
-                Thread.sleep(forTimeInterval: 2.5)
+                Thread.sleep(forTimeInterval: 1.5)
                 let ok = self.doMount()
                 self.publish {
                     self.mounted = ok
@@ -199,7 +194,7 @@ final class ServerMount: ObservableObject, Identifiable {
             var local = self.isDaemonUp()
             if !local {
                 self.startDaemon()
-                Thread.sleep(forTimeInterval: 2.5)
+                Thread.sleep(forTimeInterval: 1.5)
                 local = self.isDaemonUp()
             }
             self.publish { self.localOK = local; self.mounted = self.isVolumeMounted() }
@@ -228,11 +223,9 @@ final class ServerMount: ObservableObject, Identifiable {
             self.stopDaemon()
             Thread.sleep(forTimeInterval: 0.4)
             self.performUmount()
-            self.stopDNS()
             Thread.sleep(forTimeInterval: 0.4)
-            self.startDNS()
             self.startDaemon()
-            Thread.sleep(forTimeInterval: 2.5)
+            Thread.sleep(forTimeInterval: 1.5)
             let ok = self.doMount()
             self.publish {
                 self.mounted = ok
@@ -251,9 +244,8 @@ final class ServerMount: ObservableObject, Identifiable {
                 self.publish { self.mounted = false; self.message = "已卸载" }
             } else {
                 if !self.isDaemonUp() {
-                    self.startDNS()
                     self.startDaemon()
-                    Thread.sleep(forTimeInterval: 2.5)
+                    Thread.sleep(forTimeInterval: 1.5)
                 }
                 let ok = self.doMount()
                 self.publish { self.mounted = ok; self.message = ok ? "已挂载" : "挂载失败" }
@@ -269,33 +261,6 @@ final class ServerMount: ObservableObject, Identifiable {
         }
     }
 
-    // MARK: - mDNS（让卷名 = 用户起的名字）
-
-    private func startDNS() {
-        guard dnsProc?.isRunning != true else { return }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/dns-sd")
-        p.arguments = ["-P", slug, "_http._tcp", "local",
-                       "\(profile.webdavPort)", "\(slug).local", "127.0.0.1"]
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        do {
-            try p.run()
-            dnsProc = p
-            appendLog("dns-sd 注册 \(slug).local")
-        } catch {
-            appendLog("dns-sd 启动失败: \(error)")
-        }
-    }
-
-    private func stopDNS() {
-        if let d = dnsProc, d.isRunning {
-            d.terminate()
-            d.waitUntilExit()
-        }
-        dnsProc = nil
-    }
-
     // MARK: - rclone 守护进程
 
     private func startDaemon() {
@@ -306,7 +271,6 @@ final class ServerMount: ObservableObject, Identifiable {
             "serve", "webdav", remoteSpec,
             "--config", confURL.path,
             "--addr", "127.0.0.1:\(profile.webdavPort)",
-            "--user", Self.localUser, "--pass", Self.localPass,
             "--vfs-cache-mode", "writes",
             "--vfs-cache-max-size", "50G",
             "--vfs-cache-max-age", "24h",
@@ -363,42 +327,71 @@ final class ServerMount: ObservableObject, Identifiable {
         return type == "webdav"
     }
 
+    /// 用系统自带的 mount_webdav 挂到 ~/Mounts/<卷名>：
+    /// 普通用户即可挂载，不需要 root、不弹授权框，后台可靠。
     @discardableResult
     private func doMount() -> Bool {
-        if isVolumeMounted() { return true }
-        guard let url = URL(string: mountURLString) else { return false }
-
-        if let handle = dlopen("/System/Library/Frameworks/NetFS.framework/NetFS", RTLD_LAZY),
-           let sym = dlsym(handle, "NetFSMountURLSync") {
-            typealias MountFn = @convention(c) (UnsafeRawPointer?, UnsafeRawPointer?,
-                                                UnsafeRawPointer?, UnsafeRawPointer?,
-                                                UnsafeRawPointer?, UnsafeRawPointer?,
-                                                UnsafeMutablePointer<UnsafeRawPointer?>?) -> Int32
-            let fn = unsafeBitCast(sym, to: MountFn.self)
-            let urlPtr = Unmanaged.passUnretained(url as NSURL).toOpaque()
-            let userPtr = Unmanaged.passUnretained(Self.localUser as NSString).toOpaque()
-            let passPtr = Unmanaged.passUnretained(Self.localPass as NSString).toOpaque()
-            let rc = fn(urlPtr, nil, userPtr, passPtr, nil, nil, nil)
-            if rc == 0 && isVolumeMounted() {
-                makeDesktopAlias()
-                appendLog("已挂载 \(mountPoint)（NetFS）")
-                return true
-            }
-            appendLog("NetFS 挂载失败 rc=\(rc)，改用 osascript")
+        if isVolumeMounted() {
+            makeDesktopAlias()
+            return true
         }
+        guard isDaemonUp() else {
+            appendLog("挂载跳过：本地 WebDAV 端口未就绪")
+            return false
+        }
+        let fm = FileManager.default
+        try? fm.createDirectory(atPath: Self.mountsRoot, withIntermediateDirectories: true)
+        // 挂载点目录必须已存在；若里面有残留同名文件不影响挂载
+        try? fm.createDirectory(atPath: mountPoint, withIntermediateDirectories: true)
 
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        p.arguments = ["-e", "try\nmount volume \"\(mountURLString)\"\nend try"]
-        try? p.run()
-        p.waitUntilExit()
-        Thread.sleep(forTimeInterval: 1.5)
+        p.executableURL = URL(fileURLWithPath: "/sbin/mount_webdav")
+        p.arguments = ["-v", sanitizedVolumeName, mountURLString, mountPoint]
+        var env = ProcessInfo.processInfo.environment
+        for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                  "http_proxy", "https_proxy", "all_proxy"] {
+            env.removeValue(forKey: k)
+        }
+        env["NO_PROXY"] = "*"
+        env["no_proxy"] = "*"
+        p.environment = env
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+
+        do { try p.run() } catch {
+            appendLog("mount_webdav 启动失败: \(error)")
+            return false
+        }
+        // 最多等 12 秒，避免卡死线程
+        var waited = 0.0
+        while p.isRunning && waited < 12 {
+            Thread.sleep(forTimeInterval: 0.25)
+            waited += 0.25
+        }
+        if p.isRunning {
+            p.terminate()
+            appendLog("mount_webdav 超时，已终止")
+            return false
+        }
+        Thread.sleep(forTimeInterval: 0.6)
         let ok = isVolumeMounted()
         if ok {
             makeDesktopAlias()
-            appendLog("已挂载 \(mountPoint)（osascript）")
+            appendLog("已挂载 \(mountPoint)")
+        } else {
+            appendLog("mount_webdav 失败，退出码 \(p.terminationStatus)")
         }
         return ok
+    }
+
+    /// 卷名用用户输入的名字，去掉路径分隔符等非法字符
+    private var sanitizedVolumeName: String {
+        var n = profile.displayName
+        for bad in ["/", ":", "\\", "\0"] {
+            n = n.replacingOccurrences(of: bad, with: "-")
+        }
+        n = n.trimmingCharacters(in: .whitespacesAndNewlines)
+        return n.isEmpty ? slug : n
     }
 
     private func performUmount() {
@@ -441,7 +434,6 @@ final class ServerMount: ObservableObject, Identifiable {
            attrs[.type] as? FileAttributeType == .typeSymbolicLink {
             try? FileManager.default.removeItem(at: url)
         } else if FileManager.default.fileExists(atPath: url.path) {
-            // 只清我们自己建的链接；普通文件/文件夹不动
             if let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: url.path), !dest.isEmpty {
                 try? FileManager.default.removeItem(at: url)
             }
