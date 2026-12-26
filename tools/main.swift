@@ -584,6 +584,35 @@ check(settingsSrc.contains("let ok = editingExisting ? model.updateServer(p) : m
 check(settingsSrc.contains("✗ 保存 SMB 凭据到钥匙串失败"), "P1-2 显示三语钥匙串失败提示")
 check(settingsSrc.contains("return\n        }\n        if !editingExisting"), "P1-2 失败时保留表单密码且不写配置")
 
+
+// T3 P1: BoundedProcess.register 重复调用进程表一致性
+let bpSrc = boundedSrc
+let keychainSrc = (try? String(contentsOfFile: "Sources/FourTFTP/SMBKeychain.swift", encoding: .utf8)) ?? ""
+check(bpSrc.contains("if active[pid] === p { active.removeValue(forKey: pid) }"),
+      "T3-P1-3 register 重复调用时按 Process 身份注销，避免误删其他实例")
+check(bpSrc.contains("active[pid] = p"),
+      "T3-P1-3 active 表以 PID 为键，重复 register 幂等覆盖")
+
+// T3 P1: 孤儿挂载清理不误卸用户 ~/Mounts 中其他卷
+check(smbMountSrc.contains("guard type == \"smbfs\" else { continue }"),
+      "T3-P1-2 孤儿清理仅处理 smbfs 卷，跳过用户其他文件系统")
+check(smbMountSrc.contains("ProtocolLogic.isManagedSMBMount(name: name, configuredSlugs: known)"),
+      "T3-P1-2 孤儿清理按配置 slug 白名单跳过受管挂载")
+check(appModelSrc.contains("let configured = Set(store.servers"),
+      "T3-P1-2 孤儿清理白名单来自当前配置")
+
+// T3 P1: 认证期密码行擦除与 0600 权限
+check(smbMountSrc.contains("defer { scrubSMBPassword() }"),
+      "T3-P1-1 doSMBMount 无论成功/失败/超时均擦除密码")
+check(smbMountSrc.contains("guard writeSMBRcfileWithPassword(password) else"),
+      "T3-P1-1 含密码 nsmb.conf 必须 0600 原子写成功才启动 mount_smbfs")
+check(keychainSrc.contains("try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: tmp.path)"),
+      "T3-P1-1 0600 临时文件落盘后才替换 nsmb.conf")
+check(keychainSrc.contains("guard isPrivateFile(tmp, mode: mode) else"),
+      "T3-P1-1 临时文件权限校验不通过则拒绝写入密码")
+check(smbMountSrc.contains("scrubSMBPasswordIfMountFinished()"),
+      "T3-P1-1 挂载完成/进程退出后立即擦除密码")
+
 print("")
 print("RESULT: \(passed) PASS, \(failed) FAIL")
 exit(failed == 0 ? 0 : 1)
