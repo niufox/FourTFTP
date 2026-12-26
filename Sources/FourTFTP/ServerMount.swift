@@ -2,8 +2,8 @@ import Foundation
 import AppKit
 
 /// 一台服务器对应一个实例：
-/// - SFTP：rclone WebDAV 守护 + /sbin/mount_webdav 挂到 ~/Mounts/<slug>
-/// - SMB：macOS 原生 /sbin/mount_smbfs 挂到 ~/Mounts/<slug>，凭据存钥匙串，隔离 HOME 的 nsmb.conf 传参数
+/// - SFTP：rclone WebDAV 守护 + /sbin/mount_webdav 挂到 ~/Mounts/<slug>（原路径零回归）
+/// - SMB：macOS 原生 /sbin/mount_smbfs 挂到 ~/Mounts/<slug>，凭据存钥匙串，隔离 HOME 的 0600 nsmb.conf 仅认证期含密码
 final class ServerMount: ObservableObject, Identifiable {
 
     let id: UUID
@@ -20,7 +20,7 @@ final class ServerMount: ObservableObject, Identifiable {
     private let confURL: URL
     private let rcloneURL: URL
     private let logURL: URL
-    /// 隔离 HOME 根目录：只含 Library/Preferences/nsmb.conf（无密码），给 SMBClient 读取
+    /// 隔离 HOME 根目录：只含 Library/Preferences/nsmb.conf（认证后覆写为无密码模板）
     private let smbHomeURL: URL
     private let smbRcURL: URL
 
@@ -31,6 +31,10 @@ final class ServerMount: ObservableObject, Identifiable {
     private var lastStateKey = ""
     private var started = false
     private var daemonStdout: FileHandle?
+
+    /// SMB 密码已写入 nsmb.conf 的截止时刻，用于尽早原子擦除
+    private var smbPasswordDeadline: Date = .distantPast
+    private let smbPasswordWindow: TimeInterval = 0.4
 
     init(profile: ServerProfile, slug: String, remoteName: String,
          confURL: URL, rcloneURL: URL, logURL: URL) {
@@ -86,10 +90,15 @@ final class ServerMount: ObservableObject, Identifiable {
         return L("未挂载")
     }
 
-    /// 桌面快捷方式指向挂载点，用户看到的是自己起的名字
+    /// 桌面快捷方式指向挂载点；SMB 有子目录时指向挂载点下的子目录软链
     var desktopAlias: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Desktop/\(profile.displayName)")
+    }
+
+    /// SMB 子目录软链的位置：位于挂载点内部，挂载/卸载与别名清理保持一致
+    var smbSubAliasPath: String {
+        "\(mountPoint)/.4tftp-subdir-alias"
     }
 
     // MARK: - 生命周期
@@ -115,7 +124,7 @@ final class ServerMount: ObservableObject, Identifiable {
                 if ok {
                     self.message = L(self.isSMB ? "SMB 已挂载" : "已挂载")
                 } else if !self.serverOK {
-                    self.message = L(self.isSMB ? "SMB 服务未就绪：检查 NAS 的 SMB 开关与 445 端口"
+                    self.message = L(self.isSMB ? "SMB 服务未就绪：检查 NAS 的 SMB 开关与 \(self.profile.port) 端口"
                                                 : "SFTP 服务未就绪：检查网络与服务器 SSH 端口")
                 } else {
                     self.message = L(self.isSMB ? "SMB 挂载失败：检查共享名、账号密码与 NAS 的 SMB 设置"
@@ -132,26 +141,33 @@ final class ServerMount: ObservableObject, Identifiable {
             if unmount { self.performUmount() }
             self.stopDaemon()
             self.removeDesktopAlias()
+            self.removeSMBSubAlias()
+            self.scrubSMBPassword()
             self.publish { self.mounted = false; self.localOK = false; self.message = L("已停止") }
         }
     }
 
-    /// 退出时快速收尾，不阻塞主线程
+    /// 退出时先卸载本机的 smbfs/webdav 卷，再交给 AppModel 一次性 BoundedProcess.killAll()
     func terminateChildren() {
+        if isVolumeMounted() {
+            Self.forceUnmount(path: mountPoint)
+        }
+        clearSMBPasswordNow()
         rcloneProc?.terminate()
-        BoundedProcess.killAll()
     }
 
     /// 阻塞式收尾：卸载 → 停服务 → 清别名（删除服务器时用，勿在主线程调用）
+    /// 钥匙串与 smb-home 清理放在最后，保证 umount 与别名清理即便失败也不会漏删凭据。
     func shutdownSync() {
         started = false
         queue.sync {
             self.performUmount()
             self.stopDaemon()
             self.removeDesktopAlias()
+            self.removeSMBSubAlias()
             if self.isSMB {
+                SMBHomeFiles.removeSMBHome(self.smbHomeURL)
                 SMBKeychain.delete(for: self.remoteName)
-                Self.removeSMBHome(self.smbHomeURL)
             }
         }
         publish { self.mounted = false; self.localOK = false; self.message = L("已停止") }
@@ -171,6 +187,8 @@ final class ServerMount: ObservableObject, Identifiable {
                 self.slug = newSlug
                 self.message = L("配置已更新，正在重连…")
             }
+            self.removeDesktopAlias()
+            self.removeSMBSubAlias()
             if oldName != new.displayName {
                 let old = FileManager.default.homeDirectoryForCurrentUser
                     .appendingPathComponent("Desktop/\(oldName)")
@@ -180,8 +198,8 @@ final class ServerMount: ObservableObject, Identifiable {
                 Self.forceUnmount(path: "\(Self.mountsRoot)/\(oldSlug)")
             }
             if switchedFromSMB {
+                SMBHomeFiles.removeSMBHome(self.smbHomeURL)
                 SMBKeychain.delete(for: self.remoteName)
-                Self.removeSMBHome(self.smbHomeURL)
             }
             self.offlineTicks = 0
             self.lastStateKey = ""
@@ -214,6 +232,7 @@ final class ServerMount: ObservableObject, Identifiable {
             self.checking = true
             defer { self.checking = false }
             self.tickCount += 1
+            self.scrubSMBPasswordIfExpired()
 
             let srv = self.probeServer()
             let isMounted = self.isVolumeMounted()
@@ -309,7 +328,11 @@ final class ServerMount: ObservableObject, Identifiable {
             guard let self = self else { return }
             if self.isVolumeMounted() {
                 self.performUmount()
-                self.publish { self.mounted = false; self.localOK = false; self.message = L("已卸载") }
+                self.publish {
+                    self.mounted = false
+                    self.localOK = false
+                    self.message = L(self.isSMB ? "SMB 已卸载" : "已卸载")
+                }
             } else {
                 self.prepareTransport()
                 let ok = self.doMount()
@@ -327,7 +350,7 @@ final class ServerMount: ObservableObject, Identifiable {
 
     func openVolume() {
         if isVolumeMounted() {
-            NSWorkspace.shared.open(URL(fileURLWithPath: mountPoint))
+            NSWorkspace.shared.open(URL(fileURLWithPath: aliasTarget))
         } else {
             NSWorkspace.shared.open(URL(fileURLWithPath: NSHomeDirectory()))
         }
@@ -351,23 +374,43 @@ final class ServerMount: ObservableObject, Identifiable {
         }
     }
 
-    private func writeSMBRcfile() {
-        let fm = FileManager.default
-        let prefs = smbRcURL.deletingLastPathComponent()
-        try? fm.createDirectory(at: prefs, withIntermediateDirectories: true)
+    /// 原子写无密码模板，并强校验 0600 / 0700
+    @discardableResult
+    private func writeSMBRcfile() -> Bool {
         let content = ProtocolLogic.smbfsRcfile(host: profile.host, port: profile.port)
-        do {
-            try content.write(to: smbRcURL, atomically: true, encoding: .utf8)
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: smbRcURL.path)
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: smbHomeURL.path)
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: prefs.path)
-        } catch {
-            appendLog("写 nsmb.conf 失败: \(error)")
-        }
+        let ok = SMBHomeFiles.writeAtomic(content, to: smbRcURL)
+        if !ok { appendLog("写隔离 nsmb.conf 失败") }
+        return ok
     }
 
-    /// SMB 真实健康检查：挂载点存在且为 smbfs，并且能枚举目录项（不使用 TCP 探活冒充）。
-    /// SFTP 真实健康检查：rclone 守护进程在跑 + 回环端口可读 + 挂载点是 webdav。
+    /// 认证期短窗写含密码的完整 nsmb.conf：必须 0600 原子写，且旧文件非 0600 时拒绝写入
+    private func writeSMBRcfileWithPassword(_ password: String) -> Bool {
+        let content = ProtocolLogic.smbfsRcfileWithPassword(
+            host: profile.host, port: profile.port, password: password
+        )
+        return SMBHomeFiles.writeAtomic(content, to: smbRcURL)
+    }
+
+    /// 把 nsmb.conf 原子覆写为无密码模板
+    private func scrubSMBPassword() {
+        guard isSMB else { return }
+        smbPasswordDeadline = .distantPast
+        _ = writeSMBRcfile()
+    }
+
+    private func scrubSMBPasswordIfExpired() {
+        guard isSMB, smbPasswordDeadline != .distantPast, Date() >= smbPasswordDeadline else { return }
+        scrubSMBPassword()
+    }
+
+    private func clearSMBPasswordNow() {
+        guard isSMB else { return }
+        _ = writeSMBRcfile()
+        smbPasswordDeadline = .distantPast
+    }
+
+    /// SMB 真实健康检查：挂载点存在且为 smbfs，并且有界可读。
+    /// SFTP 真实健康检查：rclone 守护进程在跑 + 回环端口可读 + 挂载点是 webdav（与 746485d 一致）。
     private func isServiceHealthy() -> Bool {
         if isSMB {
             return isVolumeMounted() && isMountReadable()
@@ -402,6 +445,7 @@ final class ServerMount: ObservableObject, Identifiable {
         }
         do {
             try p.run()
+            BoundedProcess.register(p)
             rcloneProc = p
             daemonStdout = fh
             appendLog("rclone 启动 pid=\(p.processIdentifier) port=\(profile.webdavPort)")
@@ -413,8 +457,7 @@ final class ServerMount: ObservableObject, Identifiable {
     }
 
     private func stopDaemon() {
-        if let d = rcloneProc, d.isRunning {
-            d.terminate()
+        if let d = rcloneProc {
             _ = BoundedProcess.waitForExit(d, timeout: 5)
         }
         try? daemonStdout?.close()
@@ -450,19 +493,33 @@ final class ServerMount: ObservableObject, Identifiable {
         return Self.expectedFSTypes.contains(type)
     }
 
-    /// 真实可读性检查：SMB 挂载点必须能打开并枚举目录，拒绝把卡死的挂载当成正常
+    /// 真实可读性检查：仅 SMB 使用，有界超时避免卡死的目录枚举拖死主线程/队列。
+    /// SFTP 保持 746485d 的判定，不要求目录非空（健康空目录不得反复卸载重挂）。
     private func isMountReadable() -> Bool {
-        guard let items = try? FileManager.default.contentsOfDirectory(atPath: mountPoint) else {
-            return false
+        let timeout: TimeInterval = 2.0
+        let sem = DispatchSemaphore(value: 0)
+        var readable = false
+        DispatchQueue.global(qos: .utility).async {
+            let fm = FileManager.default
+            // 能列举目录即视为可读；空目录同样是健康目录
+            let items = try? fm.contentsOfDirectory(atPath: self.mountPoint)
+            readable = items != nil || fm.isReadableFile(atPath: self.mountPoint)
+            sem.signal()
         }
-        return !items.isEmpty || FileManager.default.isReadableFile(atPath: mountPoint)
+        return sem.wait(timeout: .now() + timeout) == .success && readable
     }
 
     @discardableResult
     private func doMount() -> Bool {
+        // 已挂载时同样要求有界可读性检查，避免卡死的 smbfs 被误判为就绪
         if isVolumeMounted() {
-            makeDesktopAlias()
-            return true
+            if isSMB && !isMountReadable() {
+                appendLog("挂载点已存在但不可读，先强制卸载")
+                performUmount()
+            } else {
+                makeDesktopAlias()
+                return true
+            }
         }
         guard waitDaemon(timeout: isSMB ? 0.1 : 10) else {
             appendLog(isSMB ? "SMB 挂载跳过：凭据或 nsmb.conf 未就绪"
@@ -476,26 +533,22 @@ final class ServerMount: ObservableObject, Identifiable {
         return isSMB ? doSMBMount() : doWebDAVMount()
     }
 
-    /// 原生 smbfs 挂载：密码只从钥匙串读入 env，再写入 0600 隔离 HOME 的 nsmb.conf；
-    /// 子进程 argv 中没有任何密码，mount_smbfs 用 -N 读取该文件并复用系统 SMB 会话。
+    /// 原生 smbfs 挂载：密码只从钥匙串读入，0600 原子写隔离 HOME 的 nsmb.conf，
+    /// 启动 mount_smbfs 后 0.4 秒内原子覆写为无密码模板，并在退出时再次兜底擦除；
+    /// 子进程 argv 与环境变量中没有任何密码，不使用未证实有效的 NSMB_CONF。
     private func doSMBMount() -> Bool {
-        guard let password = SMBKeychain.read(for: remoteName) else {
+        guard let password = SMBKeychain.read(for: remoteName), !password.isEmpty else {
             appendLog("SMB 挂载跳过：钥匙串中没有该服务器凭据")
             publish { self.message = L("读取 SMB 凭据失败，请重新输入密码并保存") }
             return false
         }
-        let rcLine = "password=\(password)\n"
-        do {
-            try rcLine.appendFileIfNeeded(to: smbRcURL, mode: 0o600)
-        } catch {
-            appendLog("SMB 凭据写入隔离 nsmb.conf 失败")
+        guard writeSMBRcfileWithPassword(password) else {
+            appendLog("SMB 凭据写入隔离 nsmb.conf 失败（权限校验未通过）")
             publish { self.message = L("读取 SMB 凭据失败，请重新输入密码并保存") }
             return false
         }
-        defer {
-            // 无论成功失败，立即移除明文密码行，仅保留不含密码的参数段
-            writeSMBRcfile()
-        }
+        // 无论成功、失败或超时，退出时必定覆写为无密码模板
+        defer { scrubSMBPassword() }
 
         let source = ProtocolLogic.smbfsMountSource(
             host: profile.host,
@@ -506,27 +559,46 @@ final class ServerMount: ObservableObject, Identifiable {
         )
         let args = ProtocolLogic.smbfsArguments(mountSource: source, mountPoint: mountPoint)
         // getenv("HOME") 决定 macOS SMBClient 读取哪个 nsmb.conf；不修改用户真实 ~/Library/Preferences/nsmb.conf
-        let env = ["HOME": smbHomeURL.path, "NSMB_CONF": smbRcURL.path]
-        let r = BoundedProcess.run(
-            executable: "/sbin/mount_smbfs",
-            arguments: args,
-            environment: env,
-            timeout: 20,
-            captureOutput: true
-        )
-        if r.timedOut {
+        let env = ["HOME": smbHomeURL.path]
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/sbin/mount_smbfs")
+        p.arguments = args
+        p.environment = BoundedProcess.cleanEnvironment(env)
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do {
+            try p.run()
+        } catch {
+            try? pipe.fileHandleForReading.close()
+            try? pipe.fileHandleForWriting.close()
+            appendLog("mount_smbfs 启动失败: \(error)")
+            return false
+        }
+        BoundedProcess.register(p)
+        // mount_smbfs 启动后尽早覆写无密码模板（macOS SMBClient 已读入或在认证期前读取）
+        smbPasswordDeadline = Date().addingTimeInterval(smbPasswordWindow)
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + smbPasswordWindow) { [weak self] in
+            self?.scrubSMBPasswordIfExpired()
+        }
+        let r = BoundedProcess.waitForExit(p, timeout: 20)
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        try? pipe.fileHandleForReading.close()
+        try? pipe.fileHandleForWriting.close()
+        let output = String(data: data, encoding: .utf8) ?? ""
+        if !r {
             appendLog("mount_smbfs 超时，已终止（避免 Finder 卡死）")
             publish { self.message = L("SMB 挂载超时，已终止以避免 Finder 卡死") }
             return false
         }
-        Thread.sleep(forTimeInterval: 0.5)
+        Thread.sleep(forTimeInterval: 0.3)
         let ok = isVolumeMounted() && isMountReadable()
         if ok {
             makeDesktopAlias()
-            appendLog("已挂载 \(mountPoint) (smbfs)")
+            appendLog("已挂载 \(mountPoint) (smbfs) source=\(source)")
         } else {
-            let hint = Self.smbErrorHint(from: r.output, status: r.status)
-            appendLog("mount_smbfs 失败，退出码 \(r.status)")
+            let hint = Self.smbErrorHint(from: output, status: p.terminationStatus)
+            appendLog("mount_smbfs 失败，退出码 \(p.terminationStatus)")
             publish { self.message = L(hint) }
         }
         return ok
@@ -544,10 +616,10 @@ final class ServerMount: ObservableObject, Identifiable {
             return "SMB 共享名或子目录不存在：检查 NAS 共享列表"
         }
         if text.contains("timed out") || text.contains("timeout") || text.contains("operation timed out") {
-            return "SMB 连接超时：检查网络与 NAS 的 445 端口"
+            return "SMB 连接超时：检查网络与 NAS 的 SMB 端口"
         }
         if text.contains("no route") || text.contains("connection refused") || text.contains("could not connect") {
-            return "SMB 服务未就绪：检查 NAS 的 SMB 开关与 445 端口"
+            return "SMB 服务未就绪：检查 NAS 的 SMB 开关与端口"
         }
         return "SMB 挂载失败：检查共享名、账号密码与 NAS 的 SMB 设置"
     }
@@ -570,6 +642,7 @@ final class ServerMount: ObservableObject, Identifiable {
             appendLog("mount_webdav 启动失败: \(error)")
             return false
         }
+        BoundedProcess.register(p)
         if !BoundedProcess.waitForExit(p, timeout: 12) {
             appendLog("mount_webdav 超时，已终止")
             return false
@@ -596,8 +669,15 @@ final class ServerMount: ObservableObject, Identifiable {
     }
 
     private func performUmount() {
-        guard isVolumeMounted() else { return }
+        guard isVolumeMounted() else {
+            // umount 失败或挂载点已消失时，仍清掉可能残留的桌面软链与子目录软链
+            removeDesktopAlias()
+            removeSMBSubAlias()
+            return
+        }
         Self.forceUnmount(path: mountPoint)
+        removeSMBSubAlias()
+        removeDesktopAlias()
         appendLog("已卸载 \(mountPoint)")
     }
 
@@ -612,30 +692,97 @@ final class ServerMount: ObservableObject, Identifiable {
         }
     }
 
+    /// 桌面软链目标：SMB 有子目录时先建挂载点内的软链，桌面指向该软链；
+    /// 卸载时随挂载点一起消失，且 removeSMBSubAlias 幂等清理。
+    private var aliasTarget: String {
+        if isSMB, let target = ProtocolLogic.smbAliasTargetPath(
+            mountPoint: mountPoint, remotePath: profile.remotePath
+        ), FileManager.default.fileExists(atPath: target) {
+            return smbSubAliasPath
+        }
+        return mountPoint
+    }
+
     private func makeDesktopAlias() {
+        if isSMB {
+            if let target = ProtocolLogic.smbAliasTargetPath(
+                mountPoint: mountPoint, remotePath: profile.remotePath
+            ) {
+                if ProtocolLogic.cleanSMBAliasSubpath(profile.remotePath) == nil {
+                    removeSMBSubAlias()
+                } else {
+                    let fm = FileManager.default
+                    if fm.fileExists(atPath: target) {
+                        Self.removeAlias(at: URL(fileURLWithPath: smbSubAliasPath))
+                        try? fm.createSymbolicLink(atPath: smbSubAliasPath, withDestinationPath: target)
+                    } else {
+                        removeSMBSubAlias()
+                    }
+                }
+            } else {
+                removeSMBSubAlias()
+            }
+        }
         let link = desktopAlias
         Self.removeAlias(at: link)
         try? FileManager.default.createSymbolicLink(at: link,
-                                                    withDestinationURL: URL(fileURLWithPath: mountPoint))
+                                                    withDestinationURL: URL(fileURLWithPath: aliasTarget))
     }
 
     func removeDesktopAlias() {
         Self.removeAlias(at: desktopAlias)
     }
 
+    private func removeSMBSubAlias() {
+        Self.removeAlias(at: URL(fileURLWithPath: smbSubAliasPath))
+    }
+
     private static func removeAlias(at url: URL) {
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-           attrs[.type] as? FileAttributeType == .typeSymbolicLink {
-            try? FileManager.default.removeItem(at: url)
-        } else if FileManager.default.fileExists(atPath: url.path) {
-            if let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: url.path), !dest.isEmpty {
-                try? FileManager.default.removeItem(at: url)
-            }
+        let fm = FileManager.default
+        if (try? fm.destinationOfSymbolicLink(atPath: url.path)) != nil {
+            try? fm.removeItem(at: url)
+        } else if let attrs = try? fm.attributesOfItem(atPath: url.path),
+                  attrs[.type] as? FileAttributeType == .typeSymbolicLink {
+            try? fm.removeItem(at: url)
         }
     }
 
-    private static func removeSMBHome(_ url: URL) {
-        try? FileManager.default.removeItem(at: url)
+    /// 启动时孤儿检查：~/Mounts 下非本 app 配置管理的 smbfs 挂载卸载，
+    /// 并清理桌面上指向这些挂载点的残留软链。不触碰用户手动挂载的其它卷。
+    static func cleanOrphanSMBMounts(knownSlugs: Set<String> = [],
+                                     log: @escaping (String) -> Void = { _ in }) {
+        let fm = FileManager.default
+        let mountsRoot = Self.mountsRoot
+        var configuredSlugs = knownSlugs
+        for p in AppModel.shared.store.servers { configuredSlugs.insert(p.slugBase.lowercased()) }
+        guard let entries = try? fm.contentsOfDirectory(atPath: mountsRoot) else { return }
+        for name in entries {
+            let path = "\(mountsRoot)/\(name)"
+            var fs = statfs()
+            guard statfs(path, &fs) == 0 else { continue }
+            let type = withUnsafeBytes(of: fs.f_fstypename) { raw -> String in
+                guard let base = raw.bindMemory(to: CChar.self).baseAddress else { return "" }
+                return String(cString: base)
+            }
+            guard type == "smbfs" else { continue }
+            // 仍在当前配置中的挂载由 ServerMount 自己管理
+            if configuredSlugs.contains(name.lowercased()) { continue }
+            log("清理孤儿 smbfs 挂载 \(path)")
+            forceUnmount(path: path)
+            removeDesktopAliasesPointing(to: path)
+        }
+    }
+
+    private static func removeDesktopAliasesPointing(to path: String) {
+        let desktop = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: desktop.path) else { return }
+        for name in entries {
+            let url = desktop.appendingPathComponent(name)
+            guard let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: url.path) else { continue }
+            if dest == path || dest.hasPrefix(path + "/") {
+                removeAlias(at: url)
+            }
+        }
     }
 
     /// 仅 SFTP：清理 ._ 垃圾文件必须有超时并回收进程，绝不留挂起的 rclone delete
@@ -688,22 +835,5 @@ final class ServerMount: ObservableObject, Identifiable {
             timeout: TimeInterval(Int(timeout) + 3)
         )
         return r.status == 0 && !r.timedOut
-    }
-}
-
-// MARK: - 原子写入 0600 凭据行
-
-private extension String {
-    func appendFileIfNeeded(to url: URL, mode: Int) throws {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: url.path) {
-            try (self as String).write(to: url, atomically: true, encoding: .utf8)
-        } else {
-            let handle = try FileHandle(forWritingTo: url)
-            defer { try? handle.close() }
-            handle.seekToEndOfFile()
-            handle.write(Data((self as String).utf8))
-        }
-        try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
     }
 }

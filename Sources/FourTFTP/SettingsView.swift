@@ -200,7 +200,7 @@ struct SettingsView: View {
                 }
                 GridRow {
                     label("")
-                    Text(L("SFTP 用于 SSH 服务器；SMB 用于 NAS / 家庭存储共享（端口 445）。"))
+                    Text(L("SFTP 用于 SSH 服务器；SMB 用于 NAS / 家庭存储共享（默认端口 445，可自定义）。"))
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -258,7 +258,7 @@ struct SettingsView: View {
                 GridRow {
                     label(draft.protocolType == .smb ? L("子目录") : L("远程目录"))
                     TextField(draft.protocolType == .smb
-                              ? L("共享内子目录，可留空表示共享根目录")
+                              ? L("共享内子目录，可留空表示共享根目录；通过桌面软链打开")
                               : L("例如 /data/ftp（绝对路径）"),
                               text: $draft.remotePath)
                         .textFieldStyle(.roundedBorder)
@@ -271,7 +271,7 @@ struct SettingsView: View {
                 }
             }
 
-            Text(L("配置只保存在本机 ~/Library/Application Support/4T FTP/config.json（权限 600），不会上传到任何地方。"))
+            Text(L("配置只保存在本机 ~/Library/Application Support/4T FTP/config.json（权限 600）；SFTP 密码经 rclone obscure 保存，SMB 密码只存 macOS 钥匙串，不会上传到任何地方。"))
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -377,12 +377,13 @@ struct SettingsView: View {
             p.password = SMBKeychain.read(for: AppModel.remoteName(for: p.id)) ?? ""
         }
 
-        if editingExisting {
-            model.updateServer(p)
-        } else {
-            model.addServer(p)
-            editingExisting = true
+        let ok = editingExisting ? model.updateServer(p) : model.addServer(p)
+        if !ok {
+            // 钥匙串写入失败：阻断保存、保留表单密码、显示三语错误
+            testResult = L("✗ 保存 SMB 凭据到钥匙串失败：请检查钥匙串是否已解锁后重试")
+            return
         }
+        if !editingExisting { editingExisting = true }
         // 不在内存中保留明文密码（仅 SMB；SFTP 表单继续照常回填）
         if p.protocolType == .smb {
             p.password = ""
@@ -430,7 +431,7 @@ struct SettingsView: View {
             DispatchQueue.main.async {
                 testing = false
                 testResult = ok ? L("✓ 端口可达") : L(proto == .smb
-                    ? "✗ 连不上 SMB：检查 445 端口、NAS 的 SMB 开关与账号密码"
+                    ? LF("✗ 连不上 SMB：检查 %d 端口、NAS 的 SMB 开关与账号密码", p)
                     : "✗ 连不上，检查地址/端口/网络")
             }
         }

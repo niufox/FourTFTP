@@ -1,7 +1,9 @@
 import Foundation
+import Darwin
 
 // 纯 Foundation 测试：swiftc Sources/FourTFTP/ProtocolLogic.swift Sources/FourTFTP/AppConfig.swift
-//                      Sources/FourTFTP/Localization.swift tools/main.swift -o /tmp/protocol_logic_test
+//                      Sources/FourTFTP/Localization.swift Sources/FourTFTP/SMBKeychain.swift
+//                      tools/main.swift -o /tmp/protocol_logic_test
 // 不依赖 SwiftUI / SwiftPM / XCTest。
 
 private var passed = 0
@@ -85,13 +87,14 @@ let expectedSftpArgs = [
 ]
 checkEqual(sftpArgs, expectedSftpArgs, "SFTP daemon 参数与改动前逐项一致")
 
-// MARK: - 5. SMB 原生 smbfs 参数构造（不含密码、不含 rclone）
+// MARK: - 5. SMB 原生 smbfs 参数构造（P0-1 / P0-2）
 
 let smbSource = ProtocolLogic.smbfsMountSource(
     host: "192.168.10.100", port: 445, username: "niufox", share: "NIU", remotePath: "photos/2026"
 )
-checkEqual(smbSource, "//niufox@192.168.10.100/NIU/photos/2026", "SMB 原生挂载源含 host/share/子目录")
-check(!smbSource.contains(":"), "SMB 挂载源不含端口或密码分隔符")
+checkEqual(smbSource, "//niufox@192.168.10.100/NIU", "P0-2 子目录不拼进挂载源，URL 只到 share")
+check(!smbSource.contains("photos"), "P0-2 挂载源不含子目录 segment")
+check(!smbSource.contains(":"), "445 端口挂载源不含端口分隔符")
 let smbArgs = ProtocolLogic.smbfsArguments(
     mountSource: smbSource, mountPoint: "/Users/niufox/Mounts/NAS"
 )
@@ -102,14 +105,53 @@ check(!smbArgs.contains("serve") && !smbArgs.contains("webdav"), "SMB 挂载不�
 check(ProtocolLogic.smbfsArguments(mountSource: smbSource, mountPoint: "/x").contains("-N"),
       "smbfs 使用 -N 禁止交互密码提示")
 
-// nsmb.conf 参数模板（不含密码）
+// P0-1 自定义端口必须写在 URL 服务器段 //user@host:port/share
+let smbSource1445 = ProtocolLogic.smbfsMountSource(
+    host: "nas.local", port: 1445, username: "niufox", share: "NIU", remotePath: "photos/2026"
+)
+checkEqual(smbSource1445, "//niufox@nas.local:1445/NIU", "P0-1 非 445 端口写进 URL 服务器段")
+checkEqual(ProtocolLogic.smbfsMountSource(host: "192.168.10.100", port: 1445, username: "u",
+                                          share: "NIU", remotePath: ""),
+           "//u@192.168.10.100:1445/NIU", "P0-1 IPv4 非 445 端口写进 URL")
+checkEqual(ProtocolLogic.smbfsMountSource(host: "fe80::1", port: 1445, username: "u",
+                                          share: "NIU", remotePath: ""),
+           "//u@[fe80::1]:1445/NIU", "P0-1 IPv6 字面量用方括号包住再写端口")
+checkEqual(ProtocolLogic.smbfsMountSource(host: "nas.local", port: 445, username: "u",
+                                          share: "NIU", remotePath: ""),
+           "//u@nas.local/NIU", "P0-1 445 端口不写端口段")
+checkEqual(ProtocolLogic.smbfsMountSource(host: "nas.local", port: 0, username: "u",
+                                          share: "NIU", remotePath: ""),
+           "//u@nas.local/NIU", "P0-1 非法端口不写端口段")
+checkEqual(ProtocolLogic.smbfsMountSource(host: "nas.local", port: 1445, username: "",
+                                          share: "NIU", remotePath: ""),
+           "//nas.local:1445/NIU", "P0-1 空用户名时端口仍在服务器段")
+
+// P0-2 子目录作为挂载点下的软链目标暴露
+checkEqual(ProtocolLogic.cleanSMBAliasSubpath("photos/2026"), "photos/2026", "P0-2 子目录规范化保留层级")
+checkEqual(ProtocolLogic.cleanSMBAliasSubpath("  /photos/2026/  "), "photos/2026", "P0-2 子目录去首尾斜杠与空白")
+checkEqual(ProtocolLogic.cleanSMBAliasSubpath(""), nil, "P0-2 空子目录指向 share 根")
+checkEqual(ProtocolLogic.cleanSMBAliasSubpath("//"), nil, "P0-2 纯斜杠指向 share 根")
+checkEqual(ProtocolLogic.cleanSMBAliasSubpath("../etc"), nil, "P0-2 拒绝路径遍历子目录")
+checkEqual(ProtocolLogic.cleanSMBAliasSubpath("photos/../etc"), nil, "P0-2 拒绝中间路径遍历")
+checkEqual(ProtocolLogic.cleanSMBAliasSubpath("photos//2026"), "photos/2026", "P0-2 折叠重复斜杠")
+checkEqual(ProtocolLogic.smbAliasTargetPath(mountPoint: "/Users/x/Mounts/NAS", remotePath: "photos/2026"),
+           "/Users/x/Mounts/NAS/photos/2026", "P0-2 桌面软链目标是挂载点下的子目录")
+checkEqual(ProtocolLogic.smbAliasTargetPath(mountPoint: "/Users/x/Mounts/NAS/", remotePath: ""),
+           nil, "P0-2 无子目录时桌面软链直接指向挂载点")
+
+// nsmb.conf 模板：P0-1 / P1-1 删除无效 addr/port445，永不含密码
 let rc445 = ProtocolLogic.smbfsRcfile(host: "192.168.10.100", port: 445)
 check(rc445.contains("[default]") && rc445.contains("minauth=ntlmv2"), "nsmb.conf 含 [default] 安全默认项")
-check(!rc445.contains("addr=") && !rc445.contains("password="), "445 端口 nsmb.conf 无 addr 与密码行")
+check(!rc445.contains("addr=") && !rc445.contains("password=") && !rc445.contains("port445="),
+      "P0-1/P1-1 nsmb.conf 模板无 addr、port445 与密码行")
 let rc1445 = ProtocolLogic.smbfsRcfile(host: "nas.local", port: 1445)
-check(rc1445.contains("[nas.local]") && rc1445.contains("addr=nas.local:1445"),
-      "非 445 端口通过 [SERVER] addr 指定自定义端口")
-check(!rc1445.contains("password="), "nsmb.conf 模板绝不含明文密码")
+checkEqual(rc1445, rc445, "P0-1 非 445 端口的 nsmb.conf 模板与 445 一致（端口在 URL 中）")
+check(!rc1445.contains("addr=nas.local:1445") && !rc1445.contains("port445=no_netbios"),
+      "P0-1/P2-3 删除未证实有效的 addr=host:port 与 port445=")
+let rcWithPw = ProtocolLogic.smbfsRcfileWithPassword(host: "nas.local", port: 1445, password: "S3cret\nLine2")
+check(rcWithPw.contains("[nas.local]") && rcWithPw.contains("password=S3cretLine2"),
+      "P1-1 密码仅写在 [SERVER] 段且剥离换行防半行/注入")
+check(rcWithPw.hasPrefix(rc445), "P1-1 含密码文件保留完整无密码模板前缀")
 checkEqual(ProtocolLogic.keychainService(for: "srv_78D2EDBC"), "com.niufox.fourtftp.smb.srv_78D2EDBC",
            "钥匙串服务名按 remoteName 稳定生成")
 checkEqual(ProtocolLogic.keychainAccount(for: "srv_78D2EDBC"), "smb-srv_78D2EDBC",
@@ -134,6 +176,8 @@ check(!ProtocolLogic.isValid(proto: .sftp, host: "h", port: 22, username: "u", s
       "SFTP 缺远程目录不通过")
 check(ProtocolLogic.isValid(proto: .smb, host: "memospace", port: 445, username: "u", share: "NIU", remotePath: ""),
       "SMB 校验通过（合法共享名、子目录可空）")
+check(ProtocolLogic.isValid(proto: .smb, host: "nas.local", port: 1445, username: "u", share: "NIU", remotePath: "photos/2026"),
+      "SMB 非 445 端口 + 子目录校验通过")
 check(ProtocolLogic.isValid(proto: .smb, host: "192.168.10.100", port: 445, username: "u", share: "家庭共享", remotePath: ""),
       "SMB 允许中文共享名")
 checkEqual(ProtocolLogic.validateSMBShare(""), SMBShareIssue.empty, "拒绝空共享名")
@@ -215,7 +259,7 @@ if let store = ProtocolLogic.decodeConfig(from: json(legacyMulti)) {
 let newMixed = """
 {"servers":[
   {"name":"ssh","host":"10.0.0.2","port":22,"username":"u","password":"p","remotePath":"/x","protocolType":"sftp"},
-  {"name":"nas","host":"memospace","port":445,"username":"n","password":"","smbShare":"NIU","remotePath":"sub","protocolType":"smb"}
+  {"name":"nas","host":"memospace","port":1445,"username":"n","password":"","smbShare":"NIU","remotePath":"sub","protocolType":"smb"}
 ]}
 """
 if let store = ProtocolLogic.decodeConfig(from: json(newMixed)) {
@@ -229,7 +273,11 @@ if let store = ProtocolLogic.decodeConfig(from: json(newMixed)) {
         ProtocolLogic.smbfsMountSource(host: store.servers[1].host, port: store.servers[1].port,
                                        username: store.servers[1].username, share: store.servers[1].smbShare,
                                        remotePath: store.servers[1].remotePath),
-        "//n@memospace/NIU/sub", "混合配置 SMB 原生挂载源正确"
+        "//n@memospace:1445/NIU", "混合配置 SMB 非 445 端口挂载源正确且不含子目录"
+    )
+    checkEqual(
+        ProtocolLogic.smbAliasTargetPath(mountPoint: "/Users/n/Mounts/nas", remotePath: store.servers[1].remotePath),
+        "/Users/n/Mounts/nas/sub", "混合配置 SMB 子目录软链目标正确"
     )
     checkEqual(
         ProtocolLogic.remoteSpec(remoteName: "r1", proto: store.servers[0].protocolType,
@@ -251,70 +299,234 @@ let badProto = """
 """
 check(ProtocolLogic.decodeConfig(from: json(badProto)) == nil, "未知协议值不静默当作 sftp")
 
-// MARK: - 9. 三语本地化完整性（解析 Localization.swift 的 en / ru 两个字典块，确保未翻漏）
+// MARK: - 9. 三语本地化完整性（解析 Localization.swift 的 en / ru 字典，并与源码 L()/LF() 键全量比对）
 
 let locSource = (try? String(contentsOfFile: "Sources/FourTFTP/Localization.swift", encoding: .utf8)) ?? ""
 func section(_ marker: String) -> String {
     guard let start = locSource.range(of: marker) else { return "" }
     let rest = locSource[start.upperBound...]
-    if let end = rest.range(of: "\n    ]") {
-        return String(rest[..<end.lowerBound])
-    }
+    if let end = rest.range(of: "\n    ]") { return String(rest[..<end.lowerBound]) }
     return String(rest)
 }
 let enSection = section("private static let en: [String: String] = [")
 let ruSection = section("private static let ru: [String: String] = [")
 check(!enSection.isEmpty && !ruSection.isEmpty, "找到 en / ru 本地化字典")
 
-let uiKeys = [
-    "协议", "SFTP", "SMB（NAS 共享）",
-    "SFTP 用于 SSH 服务器；SMB 用于 NAS / 家庭存储共享（端口 445）。",
-    "共享名", "在 NAS 管理 App 中查看，例如 share",
-    "共享名由 NAS 决定，不填会连不上；可在后面填共享内子目录。",
-    "子目录",
-    "共享内子目录，可留空表示共享根目录",
-    "✗ 连不上 SMB：检查 445 端口、NAS 的 SMB 开关与账号密码"
-]
-let errorKeys = [
+/// 在 UnicodeScalar 数组上找到第一个未转义引号字符串；返回 (内容, 结束引号后的标量下标)
+func quotedScalar(_ scalars: [UnicodeScalar], from start: Int) -> (String, Int)? {
+    let q = UnicodeScalar(34).value
+    let bs = UnicodeScalar(92).value
+    var out = ""
+    var escaped = false
+    var i = start
+    while i < scalars.count {
+        let v = scalars[i].value
+        if escaped {
+            if v == 110 { out.append("\n") }
+            else if v == 116 { out.append("\t") }
+            else if v == 114 { out.append("\r") }
+            else { out.unicodeScalars.append(scalars[i]) }
+            escaped = false
+        } else if v == bs {
+            escaped = true
+        } else if v == q {
+            return (out, i + 1)
+        } else {
+            out.unicodeScalars.append(scalars[i])
+        }
+        i += 1
+    }
+    return nil
+}
+
+func dictKeys(_ body: String) -> Set<String> {
+    let scalars = Array(body.split(separator: "\n").joined(separator: "\n").unicodeScalars)
+    var keys = Set<String>()
+    for line in body.split(separator: "\n") {
+        let ls = Array(line.unicodeScalars)
+        guard let first = ls.firstIndex(where: { $0.value == 34 }) else { continue }
+        guard let (key, after) = quotedScalar(ls, from: first + 1) else { continue }
+        var j = after
+        while j < ls.count && ls[j].value == 32 { j += 1 }
+        if j < ls.count && ls[j].value == 58 { keys.insert(key) }
+    }
+    _ = scalars
+    return keys
+}
+let enKeys = dictKeys(enSection)
+let ruKeys = dictKeys(ruSection)
+checkEqual(enKeys, ruKeys, "EN / RU 三语键集合完全一致")
+check(enKeys.count >= 90, "三语键数量完整（\(enKeys.count) 个）")
+
+/// 扫描源码中 L("...") / LF("...") 的首个字面量参数，以及 smbErrorHint 的 return "..."
+/// 用 UnicodeScalar 数值比较，避免 Swift String.Index 偏移陷阱
+func collectCallKeys(_ text: String, _ marker: String) -> [String] {
+    let scalars = Array(text.unicodeScalars)
+    let m = Array(marker.unicodeScalars)
+    var result: [String] = []
+    var i = 0
+    while i + m.count <= scalars.count {
+        var matched = true
+        for k in 0..<m.count where scalars[i + k].value != m[k].value { matched = false; break }
+        if matched {
+            if let (key, next) = quotedScalar(scalars, from: i + m.count) {
+                result.append(key)
+                i = next
+                continue
+            }
+        }
+        i += 1
+    }
+    return result
+}
+
+var codeKeys = Set<String>()
+let srcDir = "Sources/FourTFTP"
+if let files = try? FileManager.default.contentsOfDirectory(atPath: srcDir) {
+    for file in files where file.hasSuffix(".swift") {
+        let text = (try? String(contentsOfFile: "\(srcDir)/\(file)", encoding: .utf8)) ?? ""
+        for key in collectCallKeys(text, "L(\"") + collectCallKeys(text, "LF(\"") {
+            codeKeys.insert(key)
+        }
+        if file == "ServerMount.swift" {
+            for key in collectCallKeys(text, "return \"") where key.contains("SMB") {
+                codeKeys.insert(key)
+            }
+        }
+    }
+}
+check(codeKeys.count >= 70, "从源码扫描到足量已使用三语键（\(codeKeys.count)）")
+for key in codeKeys.sorted() {
+    check(enKeys.contains(key) && ruKeys.contains(key), "EN/RU 覆盖源码键: \(key)")
+}
+
+// 关键新增 / 变更三语键
+let changedKeys = [
+    "SMB 连接超时：检查网络与 NAS 的 SMB 端口",
+    "SMB 服务未就绪：检查 NAS 的 SMB 开关与端口",
+    "✗ 保存 SMB 凭据到钥匙串失败：请检查钥匙串是否已解锁后重试",
+    "SFTP 用于 SSH 服务器；SMB 用于 NAS / 家庭存储共享（默认端口 445，可自定义）。",
+    "共享内子目录，可留空表示共享根目录；通过桌面软链打开",
+    "配置只保存在本机 ~/Library/Application Support/4T FTP/config.json（权限 600）；SFTP 密码经 rclone obscure 保存，SMB 密码只存 macOS 钥匙串，不会上传到任何地方。",
+    "✗ 连不上 SMB：检查 %d 端口、NAS 的 SMB 开关与账号密码",
     SMBShareIssue.empty.messageKey,
     SMBShareIssue.looksLikeIP.messageKey,
-    SMBShareIssue.illegalChars.messageKey,
-    "SMB 挂载失败：检查共享名、账号密码与 NAS 的 SMB 设置",
-    "SMB 挂载超时，已终止以避免 Finder 卡死",
-    "SMB 认证失败：检查用户名与密码（可重新编辑保存凭据）",
-    "SMB 共享名或子目录不存在：检查 NAS 共享列表",
-    "SMB 连接超时：检查网络与 NAS 的 445 端口",
-    "SMB 服务未就绪：检查 NAS 的 SMB 开关与 445 端口",
-    "SMB 未挂载，正在等待重试",
-    "SMB 已挂载",
-    "SMB 已自动挂载",
-    "SMB 重连完成",
-    "SMB 重连失败",
-    "读取 SMB 凭据失败，请重新输入密码并保存",
-    "已保存 SMB 凭据到钥匙串",
-    "SFTP 服务未就绪：检查网络与服务器 SSH 端口",
-    "SFTP 挂载失败：检查远端目录与账号密码"
+    SMBShareIssue.illegalChars.messageKey
 ]
-for key in uiKeys + errorKeys {
-    let escaped = key.replacingOccurrences(of: "\\", with: "\\\\")
-        .replacingOccurrences(of: "\"", with: "\\\"")
-    check(enSection.contains("\"\(escaped)\":"), "英文翻译存在: \(key)")
-    check(ruSection.contains("\"\(escaped)\":"), "俄文翻译存在: \(key)")
+for key in changedKeys {
+    check(enKeys.contains(key) && ruKeys.contains(key), "P0/P1 新增或变更文案三语完整: \(key)")
 }
-check(enSection.contains("\"SFTP\": \"SFTP (SSH)\""), "英文 SFTP 选项有本地化说明")
-check(ruSection.contains("\"SMB（NAS 共享）\": \"SMB (общий ресурс NAS)\""), "俄文 SMB 选项含 NAS 说明")
-check(enSection.contains("\"✗ 连不上 SMB"), "英文 SMB 连不上提示已翻")
-check(ruSection.contains("\"✗ 连不上 SMB"), "俄文 SMB 连不上提示已翻")
-check(!enSection.contains("\"SMB 共享名不能为空\": \"SMB 共享名不能为空\""),
-      "英文错误文案不是中文回退")
-check(!ruSection.contains("\"SMB 共享名不能为空\": \"SMB 共享名不能为空\""),
-      "俄文错误文案不是中文回退")
+check(!enSection.contains("检查 445 端口、NAS") && !ruSection.contains("检查 445 端口、NAS"),
+      "错误提示不再写死 445 端口")
+check(!enSection.contains("\"SMB 已卸载\": \"SMB 已卸载\""), "英文 SMB 已卸载文案非中文回退")
 
-// MARK: - 10. 中文错误文案在三种语言下都非空（不由代码直接拼英文）
+// MARK: - 10. P1-1 隔离 HOME 0600 原子写 / 密码擦除 / 残留清理（真实临时目录）
 
-for issue in [SMBShareIssue.empty, .looksLikeIP, .illegalChars] {
-    check(!issue.messageKey.isEmpty, "共享名校验错误文案非空: \(issue.rawValue)")
-}
+let tmpRoot = URL(fileURLWithPath: NSTemporaryDirectory())
+    .appendingPathComponent("fourfttp-test-\(UUID().uuidString)", isDirectory: true)
+try! FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+let testHome = tmpRoot.appendingPathComponent("smb-home-srv_test", isDirectory: true)
+let testRC = testHome.appendingPathComponent("Library/Preferences/nsmb.conf")
+let tmpl = ProtocolLogic.smbfsRcfile(host: "nas.local", port: 1445)
+let pwContent = ProtocolLogic.smbfsRcfileWithPassword(host: "nas.local", port: 1445, password: "S3cret!")
+
+check(SMBHomeFiles.writeAtomic(pwContent, to: testRC), "P1-1 以 0600 原子写含密码完整 nsmb.conf")
+checkEqual((try? String(contentsOf: testRC, encoding: .utf8)) ?? "", pwContent, "P1-1 含密码文件内容完整无半行")
+check(SMBHomeFiles.isPrivateFile(testRC, mode: 0o600), "P1-1 nsmb.conf 权限为 0600")
+check(SMBHomeFiles.isPrivateFile(testHome, mode: 0o700), "P1-1 隔离 HOME 权限为 0700")
+
+// 多次覆写不得产生重复 password 行
+check(SMBHomeFiles.writeAtomic(pwContent, to: testRC), "P1-1 二次原子覆写成功")
+let pwLines = ((try? String(contentsOf: testRC, encoding: .utf8)) ?? "")
+    .split(separator: "\n").filter { $0.hasPrefix("password=") }
+checkEqual(pwLines.count, 1, "P1-1 原子覆写不产生重复 password 行")
+
+// 旧文件权限被外部改成 0644 时，拒绝追加并原子重建为 0600
+try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: testRC.path)
+check(!SMBHomeFiles.isPrivateFile(testRC, mode: 0o600), "P1-1 识别非 0600 的危险文件")
+check(SMBHomeFiles.writeAtomic(pwContent, to: testRC), "P1-1 强制重建非 0600 文件")
+check(SMBHomeFiles.isPrivateFile(testRC, mode: 0o600), "P1-1 重建后校验为 0600")
+
+// 认证后原子擦除密码行，仅剩无密码模板
+check(SMBHomeFiles.writeAtomic(tmpl, to: testRC), "P1-1 认证后原子覆写无密码模板")
+checkEqual((try? String(contentsOf: testRC, encoding: .utf8)) ?? "", tmpl, "P1-1 擦除后仅剩连接参数")
+check(!((try? String(contentsOf: testRC, encoding: .utf8)) ?? "").contains("S3cret!"), "P1-1 擦除后无明文密码残留")
+
+// 权限异常的残留目录直接整目录删除，防止读取到全局可读密码
+let badHome = tmpRoot.appendingPathComponent("smb-home-srv_bad", isDirectory: true)
+let badRC = badHome.appendingPathComponent("Library/Preferences/nsmb.conf")
+check(SMBHomeFiles.writeAtomic(pwContent, to: badRC), "P1-1 构造含密码的异常目录样本")
+try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: badRC.path)
+check(!SMBHomeFiles.scrubPassword(in: badHome, template: tmpl), "P1-1 权限异常时拒绝擦除并返回失败")
+check(!FileManager.default.fileExists(atPath: badHome.path), "P1-1 权限异常时删除整个隔离 HOME")
+
+// 启动残留清理：含密码行目录整删，无密码目录保留并修正权限
+let staleSupport = tmpRoot.appendingPathComponent("Support", isDirectory: true)
+try! FileManager.default.createDirectory(at: staleSupport, withIntermediateDirectories: true)
+let stalePwHome = staleSupport.appendingPathComponent("smb-home-srv_stale1", isDirectory: true)
+let staleCleanHome = staleSupport.appendingPathComponent("smb-home-srv_stale2", isDirectory: true)
+_ = SMBHomeFiles.writeAtomic(pwContent, to: stalePwHome.appendingPathComponent("Library/Preferences/nsmb.conf"))
+_ = SMBHomeFiles.writeAtomic(tmpl, to: staleCleanHome.appendingPathComponent("Library/Preferences/nsmb.conf"))
+try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: staleCleanHome.path)
+checkEqual(SMBHomeFiles.cleanStaleSMBHomes(in: staleSupport, template: tmpl), 2,
+           "P1-4 启动扫描清理 2 处 smb-home-* 残留")
+check(!FileManager.default.fileExists(atPath: stalePwHome.path), "P1-4 含密码残留目录被整目录删除")
+check(SMBHomeFiles.isPrivateFile(staleCleanHome, mode: 0o700), "P1-4 无密码残留目录修正为 0700")
+checkEqual((try? String(contentsOf: staleCleanHome.appendingPathComponent("Library/Preferences/nsmb.conf"), encoding: .utf8)) ?? "",
+           tmpl, "P1-4 无密码残留目录 nsmb.conf 保持模板")
+
+// MARK: - 11. 上下文检查：P1-5 / P1-6 / P1-7 / P1-8
+
+let smbMountSrc = (try? String(contentsOfFile: "Sources/FourTFTP/ServerMount.swift", encoding: .utf8)) ?? ""
+check(smbMountSrc.contains("if isVolumeMounted() {\n            if isSMB && !isMountReadable()"),
+      "P1-5 doMount 早退分支同样要求 isMountReadable()")
+check(smbMountSrc.contains("let timeout: TimeInterval = 2.0"),
+      "P1-5 isMountReadable 有界超时避免目录枚举卡死")
+check(smbMountSrc.contains("sem.wait(timeout: .now() + timeout) == .success && readable"),
+      "P1-5 超时时判定不可读，不误报就绪")
+check(smbMountSrc.contains("readable = items != nil || fm.isReadableFile(atPath: self.mountPoint)"),
+      "P1-6 可读即通过，空目录不再被误判为不健康")
+check(smbMountSrc.contains("return isDaemonUp() && isVolumeMounted()"),
+      "P1-6 SFTP 健康判定保持 746485d 原样")
+check(smbMountSrc.contains("let env = [\"HOME\": smbHomeURL.path]"),
+      "P1-1 移除未证实有效的 NSMB_CONF 环境变量")
+check(smbMountSrc.contains("SMBHomeFiles.writeAtomic"), "P1-1 使用 0600 原子覆写而非 appendFileIfNeeded")
+check(!smbMountSrc.contains("appendFileIfNeeded"), "P1-1 删除非原子追加函数")
+check(smbMountSrc.contains("smbPasswordDeadline = Date().addingTimeInterval(smbPasswordWindow)"),
+      "P1-1 mount_smbfs 启动后尽早原子擦除密码行")
+check(smbMountSrc.contains("defer { scrubSMBPassword() }"), "P1-1 defer 兜底擦除密码行")
+check(smbMountSrc.contains("SMB 已卸载"), "P2-2 SMB 卸载分支使用专用三语文案")
+check(smbMountSrc.contains("func terminateChildren() {\n        if isVolumeMounted()"),
+      "P1-7 退出前先 umount 再杀子进程")
+
+let boundedSrc = (try? String(contentsOfFile: "Sources/FourTFTP/BoundedProcess.swift", encoding: .utf8)) ?? ""
+check(boundedSrc.contains("active[p.processIdentifier] = p"), "P1-7 所有 Process 注册到 active")
+check(boundedSrc.contains("p.terminate()") && boundedSrc.contains("kill(pid, SIGKILL)"),
+      "P1-7 超时 SIGTERM→SIGKILL")
+check(boundedSrc.contains("terminateAndReap"), "P1-7 确认进程退出")
+check(boundedSrc.contains("pipe.fileHandleForWriting.close()"), "P1-7 显式关闭 pipe 两端")
+check(boundedSrc.contains("register(p)"), "P1-7 waitForExit 的进程也在 killAll 覆盖范围内")
+
+let appModelSrc = (try? String(contentsOfFile: "Sources/FourTFTP/AppModel.swift", encoding: .utf8)) ?? ""
+check(appModelSrc.contains("guard SMBKeychain.save(password: p.password, for: remoteName) else"),
+      "P1-2 钥匙串保存失败阻断保存")
+check(!appModelSrc.contains("警告：SMB 凭据写入钥匙串失败"), "P1-2 不再仅警告后继续保存")
+check(appModelSrc.contains("func cleanStaleSMBState()"), "P1-4 启动时清理 smb-home 残留与孤儿挂载")
+check(appModelSrc.contains("for m in mounts { m.terminateChildren() }\n        BoundedProcess.killAll()"),
+      "P1-7 AppModel.terminateChildren 只调一次 killAll")
+check(appModelSrc.contains("p.arguments = [\"obscure\", \"-\"]"), "P1-8 rclone obscure 使用 stdin")
+check(appModelSrc.contains("p.standardInput = input"), "P1-8 明文密码经 stdin 管道传入")
+check(!appModelSrc.contains("p.arguments = [\"obscure\", password]"), "P1-8 明文密码不进 argv")
+check(!appModelSrc.contains("SMBKeychain.delete(for: Self.remoteName(for: id))"),
+      "P1-3 removeServer 不再单独删除钥匙串")
+
+let settingsSrc = (try? String(contentsOfFile: "Sources/FourTFTP/SettingsView.swift", encoding: .utf8)) ?? ""
+check(settingsSrc.contains("let ok = editingExisting ? model.updateServer(p) : model.addServer(p)"),
+      "P1-2 save 感知保存失败")
+check(settingsSrc.contains("✗ 保存 SMB 凭据到钥匙串失败"), "P1-2 显示三语钥匙串失败提示")
+check(settingsSrc.contains("return\n        }\n        if !editingExisting"), "P1-2 失败时保留表单密码且不写配置")
 
 print("")
 print("RESULT: \(passed) PASS, \(failed) FAIL")

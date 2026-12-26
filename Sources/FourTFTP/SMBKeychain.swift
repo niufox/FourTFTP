@@ -1,5 +1,117 @@
 import Foundation
-import Security
+import AppKit
+
+/// 纯 Foundation / AppKit 的 SMB 凭据与隔离 HOME 文件工具，供逻辑测试直接编译。
+/// 只写隔离 HOME 下 0600 的 nsmb.conf，绝不触碰用户真实 ~/Library/Preferences/nsmb.conf。
+enum SMBHomeFiles {
+    /// 原子写入完整 nsmb.conf：强制 chmod 0600 并校验，写前不检查旧权限（直接原子替换）。
+    /// 成功返回 true；旧文件权限异常或写入失败时返回 false，绝不追加密码。
+    @discardableResult
+    static func writeAtomic(_ content: String, to url: URL, mode: Int = 0o600) -> Bool {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        guard ensurePrivateDirectory(dir) else { return false }
+        // 隔离 HOME 根目录（Preferences 的上两级）也强制 0700
+        let smbHome = dir.deletingLastPathComponent().deletingLastPathComponent()
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: smbHome.path)
+        // 若已有同名文件且权限不符合要求，先移除再原子重建，绝不向非 0600 文件写密码
+        if fm.fileExists(atPath: url.path) && !isPrivateFile(url, mode: mode) {
+            try? fm.removeItem(at: url)
+        }
+        let tmp = dir.appendingPathComponent(".nsmb.conf.\(UUID().uuidString).tmp")
+        do {
+            try content.write(to: tmp, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: tmp.path)
+            guard isPrivateFile(tmp, mode: mode) else {
+                try? fm.removeItem(at: tmp)
+                return false
+            }
+            // 原子替换：避免半行或重复 password 行
+            if fm.fileExists(atPath: url.path) {
+                _ = try fm.replaceItemAt(url, withItemAt: tmp)
+            } else {
+                try fm.moveItem(at: tmp, to: url)
+            }
+            try? fm.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+            return isPrivateFile(url, mode: mode)
+        } catch {
+            try? fm.removeItem(at: tmp)
+            return false
+        }
+    }
+
+    /// 确保隔离 HOME 与 Library/Preferences 均为 0700
+    static func ensurePrivateDirectory(_ dir: URL) -> Bool {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let parent = dir.deletingLastPathComponent()
+            if parent.path != dir.path && fm.fileExists(atPath: parent.path) {
+                try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
+            }
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            guard isPrivateFile(dir, mode: 0o700) else { return false }
+        } catch {
+            return false
+        }
+        return true
+    }
+
+    /// 校验文件权限恰好为期望值（或更严格，不含 group/other 位）
+    static func isPrivateFile(_ url: URL, mode: Int = 0o600) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let perm = attrs[.posixPermissions] as? NSNumber else { return false }
+        let p = perm.intValue
+        return p == mode || ((p & ~mode) == 0 && (p & mode) == mode)
+    }
+
+    /// 清理 smb-home 目录里的 nsmb.conf 密码行（原子覆写为无密码模板），保留连接参数。
+    /// 若目录或文件权限异常则无法安全读取，直接删除整个目录。
+    @discardableResult
+    static func scrubPassword(in smbHomeURL: URL, template: String) -> Bool {
+        let fm = FileManager.default
+        let rc = smbHomeURL.appendingPathComponent("Library/Preferences/nsmb.conf")
+        guard fm.fileExists(atPath: rc.path) else { return true }
+        guard isPrivateFile(smbHomeURL, mode: 0o700),
+              isPrivateFile(rc.deletingLastPathComponent(), mode: 0o700),
+              isPrivateFile(rc, mode: 0o600) else {
+            try? fm.removeItem(at: smbHomeURL)
+            return false
+        }
+        return writeAtomic(template, to: rc)
+    }
+
+    /// 删除整个隔离 HOME 目录
+    static func removeSMBHome(_ url: URL) {
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    /// 启动时清理 smb-home-* 残留：含密码行直接整目录删除，其余清除密码行，
+    /// 并修正目录权限到 0700 以防后续误用。
+    static func cleanStaleSMBHomes(in supportDir: URL, template: String) -> Int {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: supportDir.path) else { return 0 }
+        var cleaned = 0
+        for name in entries where name.hasPrefix("smb-home-") {
+            let home = supportDir.appendingPathComponent(name, isDirectory: true)
+            let rc = home.appendingPathComponent("Library/Preferences/nsmb.conf")
+            var dirInfo: ObjCBool = false
+            guard fm.fileExists(atPath: home.path, isDirectory: &dirInfo), dirInfo.boolValue else { continue }
+            if let content = try? String(contentsOf: rc, encoding: .utf8),
+               content.contains("password=") {
+                removeSMBHome(home)
+                cleaned += 1
+                continue
+            }
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: home.path)
+            if fm.fileExists(atPath: rc.path) {
+                _ = scrubPassword(in: home, template: template)
+            }
+            cleaned += 1
+        }
+        return cleaned
+    }
+}
 
 /// SMB 凭据只存 macOS 钥匙串，不进 config.json / rclone.conf / 进程 argv / 应用日志。
 /// SFTP 凭据流程完全不动（仍使用 config.json + rclone obscure + rclone.conf）。

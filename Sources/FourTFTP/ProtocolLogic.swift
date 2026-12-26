@@ -136,8 +136,29 @@ enum ProtocolLogic {
         return false
     }
 
-    /// 拼接原生 smbfs 挂载 URL：`//user@host/share[/subpath]`，不含密码。
-    /// 端口非 445 时通过 nsmb.conf 的 [SERVER] addr=host:port 传递，不放进 argv。
+    /// SMB 共享内子目录规范化：去掉首尾空白与斜杠，拒绝路径遍历。
+    /// 只用于挂载点下的软链目标，绝不拼进 mount_smbfs 的 share URL。
+    static func cleanSMBAliasSubpath(_ raw: String) -> String? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if s.isEmpty { return nil }
+        let parts = s.split(separator: "/", omittingEmptySubsequences: true)
+        guard !parts.isEmpty, parts.allSatisfy({ $0 != "." && $0 != ".." }) else { return nil }
+        return parts.joined(separator: "/")
+    }
+
+    /// 桌面软链指向的实际路径：挂载 share 后，子目录作为挂载点下的软链暴露。
+    /// 返回 nil 表示指向 share 根目录。
+    static func smbAliasTargetPath(mountPoint: String, remotePath: String) -> String? {
+        guard let sub = cleanSMBAliasSubpath(remotePath) else { return nil }
+        let base = mountPoint.hasPrefix("/") ? mountPoint : "/" + mountPoint
+        let cleanBase = base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return "/\(cleanBase)/\(sub)"
+    }
+
+    /// 拼接原生 smbfs 挂载 URL：`//user@host[:port]/share`，不含密码、不含子目录。
+    /// mount_smbfs(8) 的 URL 只到 share 一级；非 445 端口写在服务器段 `host:port`，
+    /// 已实测 macOS SMBClient 会连该端口（nsmb.conf 的 addr=host:port 不接受端口）。
     static func smbfsMountSource(
         host: String,
         port: Int,
@@ -153,18 +174,15 @@ enum ProtocolLogic {
             .replacingOccurrences(of: "@", with: "%40") ?? ""
         let cleanShare = share.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let cleanSub = remotePath.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let pctAllowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/@:$"))
         let encShare = cleanShare.addingPercentEncoding(withAllowedCharacters: pctAllowed) ?? ""
+        // host 可能是 IPv6 字面量（含冒号），需要方括号后才能写 :port
+        let hostPart = cleanHost.contains(":") ? "[\(cleanHost)]" : cleanHost
+        let hostPort = (port > 0 && port != 445) ? "\(hostPart):\(port)" : hostPart
         let userPart = cleanUser.isEmpty ? "" : "\(cleanUser)@"
-        if cleanSub.isEmpty {
-            return "//\(userPart)\(cleanHost)/\(encShare)"
-        }
-        let sub = cleanSub.split(separator: "/")
-            .map { String($0).addingPercentEncoding(withAllowedCharacters: pctAllowed) ?? "" }
-            .joined(separator: "/")
-        return "//\(userPart)\(cleanHost)/\(encShare)/\(sub)"
+        // remotePath 是共享内子目录，由 smbAliasTargetPath 在挂载点下以软链暴露，不进 URL
+        _ = remotePath
+        return "//\(userPart)\(hostPort)/\(encShare)"
     }
 
     /// 构造 mount_smbfs 命令参数；不含明文密码、不含代理环境变量。
@@ -174,15 +192,21 @@ enum ProtocolLogic {
     }
 
     /// 为 smbfs 构造隔离的 nsmb.conf（供 HOME 重定向给 SMBClient 读取）。
-    /// 内容只有连接参数，绝不含密码；自定义端口放在 [SERVER] addr=host:port。
+    /// 内容只有连接参数，绝不含密码；自定义端口由 smbfsMountSource 的 URL 服务器段传递。
     static func smbfsRcfile(host: String, port: Int) -> String {
+        _ = (host, port)
+        return ["[default]", "minauth=ntlmv2", "soft=yes", "notify_off=yes"].joined(separator: "\n") + "\n"
+    }
+
+    /// 隔离 HOME 的 nsmb.conf 含密码行版本：密码只放在 [SERVER] 段，认证期间短暂存在。
+    /// 完整原子覆写而非追加，避免半行或重复 password 行。
+    static func smbfsRcfileWithPassword(host: String, port: Int, password: String) -> String {
+        let base = smbfsRcfile(host: host, port: port)
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        var lines = ["[default]", "minauth=ntlmv2", "soft=yes", "notify_off=yes"]
-        if port > 0 && port != 445 {
-            lines += ["", "[\(cleanHost)]", "addr=\(cleanHost):\(port)", "port445=no_netbios"]
-        }
-        return lines.joined(separator: "\n") + "\n"
+        let cleanPassword = password.replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+        return base + "\n[\(cleanHost)]\npassword=\(cleanPassword)\n"
     }
 
     /// Keychain 凭据项的服务名/账号名，按服务器 UUID 稳定生成。

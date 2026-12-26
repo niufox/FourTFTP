@@ -13,14 +13,44 @@ enum BoundedProcess {
     private static let lock = NSLock()
     private static var active: [Int32: Process] = [:]
 
-    /// 终止本 app 启动的一切子进程（退出时兜底）
+    /// 注册进程到全局 active 表（所有 Process 都必须经过这里）
+    static func register(_ p: Process) {
+        lock.lock()
+        active[p.processIdentifier] = p
+        lock.unlock()
+    }
+
+    static func unregister(_ p: Process) {
+        lock.lock()
+        active.removeValue(forKey: p.processIdentifier)
+        lock.unlock()
+    }
+
+    /// 终止本 app 启动的一切子进程：先 SIGTERM，再 SIGKILL，并确认退出。
     static func killAll() {
         lock.lock()
         let procs = Array(active.values)
         lock.unlock()
-        for p in procs where p.isRunning {
-            kill(p.processIdentifier, SIGKILL)
+        for p in procs {
+            terminateAndReap(p, grace: 1.0, killGrace: 1.5)
         }
+    }
+
+    /// 统一的两级终止与回收：SIGTERM → SIGKILL → waitUntilExit（有界）
+    /// 返回进程是否已确认退出。
+    @discardableResult
+    private static func terminateAndReap(_ p: Process, grace: TimeInterval, killGrace: TimeInterval) -> Bool {
+        guard p.isRunning else { return true }
+        let pid = p.processIdentifier
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            p.waitUntilExit()
+            sem.signal()
+        }
+        p.terminate()
+        if sem.wait(timeout: .now() + grace) == .success { return true }
+        if p.isRunning { kill(pid, SIGKILL) }
+        return sem.wait(timeout: .now() + killGrace) == .success
     }
 
     /// 去掉代理环境变量，保证回环与局域网直连
@@ -50,10 +80,12 @@ enum BoundedProcess {
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = arguments
         p.environment = cleanEnvironment(environment)
-        let pipe = Pipe()
+        var pipe: Pipe?
         if captureOutput {
-            p.standardOutput = pipe
-            p.standardError = pipe
+            let p2 = Pipe()
+            p.standardOutput = p2
+            p.standardError = p2
+            pipe = p2
         } else {
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice
@@ -61,12 +93,13 @@ enum BoundedProcess {
         do {
             try p.run()
         } catch {
+            closePipe(pipe)
             return BoundedProcessResult(status: -1, timedOut: false, output: "")
         }
-        let pid = p.processIdentifier
-        lock.lock(); active[pid] = p; lock.unlock()
+        register(p)
         defer {
-            lock.lock(); active.removeValue(forKey: pid); lock.unlock()
+            unregister(p)
+            closePipe(pipe)
         }
 
         let sem = DispatchSemaphore(value: 0)
@@ -76,32 +109,32 @@ enum BoundedProcess {
         }
         let waited = sem.wait(timeout: .now() + timeout)
         if waited == .timedOut {
-            if p.isRunning { p.terminate() }
-            let grace = sem.wait(timeout: .now() + 1.0)
-            if grace == .timedOut && p.isRunning {
-                kill(pid, SIGKILL)
-                _ = sem.wait(timeout: .now() + 1.0)
-            }
-            if captureOutput { try? pipe.fileHandleForReading.close() }
+            terminateAndReap(p, grace: 1.0, killGrace: 2.0)
             return BoundedProcessResult(status: p.terminationStatus, timedOut: true, output: "")
         }
-        let data = captureOutput ? pipe.fileHandleForReading.readDataToEndOfFile() : Data()
+        let data = pipe?.fileHandleForReading.readDataToEndOfFile() ?? Data()
         let text = String(data: data, encoding: .utf8) ?? ""
         return BoundedProcessResult(status: p.terminationStatus, timedOut: false, output: text)
     }
 
-    /// 带界等待一个已启动的 Process（用于 rclone 守护进程）
+    /// 显式关闭 pipe 两端，避免 fd 泄漏
+    private static func closePipe(_ pipe: Pipe?) {
+        guard let pipe = pipe else { return }
+        try? pipe.fileHandleForReading.close()
+        try? pipe.fileHandleForWriting.close()
+    }
+
+    /// 带界等待一个已启动的 Process（用于 mount_webdav / rclone 守护进程）
     @discardableResult
     static func waitForExit(_ p: Process, timeout: TimeInterval) -> Bool {
+        register(p)
+        defer { unregister(p) }
         let sem = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .utility).async {
             p.waitUntilExit()
             sem.signal()
         }
         if sem.wait(timeout: .now() + timeout) == .success { return true }
-        if p.isRunning { p.terminate() }
-        if sem.wait(timeout: .now() + 1.5) == .success { return true }
-        if p.isRunning { kill(p.processIdentifier, SIGKILL) }
-        return sem.wait(timeout: .now() + 1.0) == .success
+        return terminateAndReap(p, grace: 1.5, killGrace: 2.0)
     }
 }

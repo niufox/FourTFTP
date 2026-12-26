@@ -58,8 +58,8 @@ final class L10n {
         "协议": "Protocol",
         "SFTP": "SFTP (SSH)",
         "SMB（NAS 共享）": "SMB (NAS share)",
-        "SFTP 用于 SSH 服务器；SMB 用于 NAS / 家庭存储共享（端口 445）。":
-            "SFTP is for SSH servers; SMB is for NAS / home storage shares (port 445).",
+        "SFTP 用于 SSH 服务器；SMB 用于 NAS / 家庭存储共享（默认端口 445，可自定义）。":
+            "SFTP is for SSH servers; SMB is for NAS / home storage shares (port 445 by default, customizable).",
         "共享名": "Share name",
         "在 NAS 管理 App 中查看，例如 share": "See your NAS management app, e.g. share",
         "共享名由 NAS 决定，不填会连不上；可在后面填共享内子目录。":
@@ -78,9 +78,9 @@ final class L10n {
         "远程目录": "Remote path",
         "例如 /data/ftp（绝对路径）": "e.g. /data/ftp (absolute path)",
         "启用（自动挂载这块盘）": "Enabled (auto-mount this disk)",
-        "共享内子目录，可留空表示共享根目录": "Subfolder inside the share (leave empty for share root)",
-        "配置只保存在本机 ~/Library/Application Support/4T FTP/config.json（权限 600），不会上传到任何地方。":
-            "Settings are stored only on this Mac at ~/Library/Application Support/4T FTP/config.json (mode 600) and never uploaded anywhere.",
+        "共享内子目录，可留空表示共享根目录；通过桌面软链打开": "Subfolder inside the share (leave empty for share root; opened via a Desktop symlink)",
+        "配置只保存在本机 ~/Library/Application Support/4T FTP/config.json（权限 600）；SFTP 密码经 rclone obscure 保存，SMB 密码只存 macOS 钥匙串，不会上传到任何地方。":
+            "Settings are stored only on this Mac at ~/Library/Application Support/4T FTP/config.json (mode 600); SFTP passwords use rclone obscure, SMB passwords are stored only in the macOS Keychain. Nothing is uploaded.",
         "测试中…": "Testing…",
         "测试连接": "Test connection",
         "删除这块盘…": "Delete this disk…",
@@ -94,8 +94,8 @@ final class L10n {
         "✓ 已保存，正在连接…": "✓ Saved, connecting…",
         "✓ 端口可达": "✓ Port reachable",
         "✗ 连不上，检查地址/端口/网络": "✗ Cannot connect — check host / port / network",
-        "✗ 连不上 SMB：检查 445 端口、NAS 的 SMB 开关与账号密码":
-            "✗ Cannot reach SMB — check port 445, the NAS SMB switch, and account password",
+        "✗ 连不上 SMB：检查 %d 端口、NAS 的 SMB 开关与账号密码":
+            "✗ Cannot reach SMB — check port %d, the NAS SMB switch, and account password",
 
         // 菜单
         "打开磁盘": "Open disk",
@@ -153,10 +153,10 @@ final class L10n {
             "SMB authentication failed — check username and password (edit and save to update credentials)",
         "SMB 共享名或子目录不存在：检查 NAS 共享列表":
             "SMB share or subfolder not found — check the share list on your NAS",
-        "SMB 连接超时：检查网络与 NAS 的 445 端口":
-            "SMB connection timed out — check the network and port 445 on your NAS",
-        "SMB 服务未就绪：检查 NAS 的 SMB 开关与 445 端口":
-            "SMB service unavailable — check the NAS SMB switch and port 445",
+        "SMB 连接超时：检查网络与 NAS 的 SMB 端口":
+            "SMB connection timed out — check the network and the SMB port on your NAS",
+        "SMB 服务未就绪：检查 NAS 的 SMB 开关与端口":
+            "SMB service unavailable — check the NAS SMB switch and port",
         "SMB 未挂载，正在等待重试":
             "SMB not mounted — waiting to retry",
         "SMB 已挂载":
@@ -171,6 +171,8 @@ final class L10n {
             "SMB reconnect failed",
         "已保存 SMB 凭据到钥匙串":
             "SMB credentials saved to Keychain",
+        "✗ 保存 SMB 凭据到钥匙串失败：请检查钥匙串是否已解锁后重试":
+            "✗ Could not save SMB credentials to Keychain — unlock Keychain and try again",
         "读取 SMB 凭据失败，请重新输入密码并保存":
             "Could not read SMB credentials — re-enter the password and save",
         "SFTP 服务未就绪：检查网络与服务器 SSH 端口":
@@ -195,8 +197,8 @@ final class L10n {
         "协议": "Протокол",
         "SFTP": "SFTP (SSH)",
         "SMB（NAS 共享）": "SMB (общий ресурс NAS)",
-        "SFTP 用于 SSH 服务器；SMB 用于 NAS / 家庭存储共享（端口 445）。":
-            "SFTP — для SSH-серверов; SMB — для общих ресурсов NAS / домашнего хранилища (порт 445).",
+        "SFTP 用于 SSH 服务器；SMB 用于 NAS / 家庭存储共享（默认端口 445，可自定义）。":
+            "SFTP — для SSH-серверов; SMB — для общих ресурсов NAS / домашнего хранилища (порт 445 по умолчанию, можно изменить).",
         "共享名": "Имя ресурса",
         "在 NAS 管理 App 中查看，例如 share": "См. приложение управления NAS, например share",
         "共享名由 NAS 决定，不填会连不上；可在后面填共享内子目录。":
@@ -215,9 +217,9 @@ final class L10n {
         "远程目录": "Удалённый каталог",
         "例如 /data/ftp（绝对路径）": "например /data/ftp (абсолютный путь)",
         "启用（自动挂载这块盘）": "Включено (автомонтирование диска)",
-        "共享内子目录，可留空表示共享根目录": "Подпапка внутри ресурса (пусто — корень ресурса)",
-        "配置只保存在本机 ~/Library/Application Support/4T FTP/config.json（权限 600），不会上传到任何地方。":
-            "Настройки хранятся только на этом Mac: ~/Library/Application Support/4T FTP/config.json (права 600), никуда не отправляются.",
+        "共享内子目录，可留空表示共享根目录；通过桌面软链打开": "Подпапка внутри ресурса (пусто — корень ресурса; открывается через символическую ссылку на Рабочем столе)",
+        "配置只保存在本机 ~/Library/Application Support/4T FTP/config.json（权限 600）；SFTP 密码经 rclone obscure 保存，SMB 密码只存 macOS 钥匙串，不会上传到任何地方。":
+            "Настройки хранятся только на этом Mac: ~/Library/Application Support/4T FTP/config.json (права 600); пароли SFTP шифруются через rclone obscure, пароли SMB хранятся только в связке ключей macOS. Никуда не отправляются.",
         "测试中…": "Проверка…",
         "测试连接": "Проверить соединение",
         "删除这块盘…": "Удалить этот диск…",
@@ -231,8 +233,8 @@ final class L10n {
         "✓ 已保存，正在连接…": "✓ Сохранено, подключение…",
         "✓ 端口可达": "✓ Порт доступен",
         "✗ 连不上，检查地址/端口/网络": "✗ Нет связи — проверьте адрес / порт / сеть",
-        "✗ 连不上 SMB：检查 445 端口、NAS 的 SMB 开关与账号密码":
-            "✗ Нет связи по SMB — проверьте порт 445, включённый SMB на NAS и учётные данные",
+        "✗ 连不上 SMB：检查 %d 端口、NAS 的 SMB 开关与账号密码":
+            "✗ Нет связи по SMB — проверьте порт %d, включённый SMB на NAS и учётные данные",
 
         // 菜单
         "打开磁盘": "Открыть диск",
@@ -290,10 +292,10 @@ final class L10n {
             "Ошибка проверки подлинности SMB — проверьте имя пользователя и пароль (сохраните настройки заново)",
         "SMB 共享名或子目录不存在：检查 NAS 共享列表":
             "Ресурс или подпапка SMB не найдены — проверьте список общих ресурсов NAS",
-        "SMB 连接超时：检查网络与 NAS 的 445 端口":
-            "Превышено время подключения SMB — проверьте сеть и порт 445 на NAS",
-        "SMB 服务未就绪：检查 NAS 的 SMB 开关与 445 端口":
-            "Служба SMB недоступна — проверьте включённый SMB на NAS и порт 445",
+        "SMB 连接超时：检查网络与 NAS 的 SMB 端口":
+            "Превышено время подключения SMB — проверьте сеть и порт SMB на NAS",
+        "SMB 服务未就绪：检查 NAS 的 SMB 开关与端口":
+            "Служба SMB недоступна — проверьте включённый SMB на NAS и порт",
         "SMB 未挂载，正在等待重试":
             "SMB не смонтировано — ожидание повторной попытки",
         "SMB 已挂载":
@@ -308,6 +310,8 @@ final class L10n {
             "Не удалось переподключить SMB",
         "已保存 SMB 凭据到钥匙串":
             "Учётные данные SMB сохранены в связке ключей",
+        "✗ 保存 SMB 凭据到钥匙串失败：请检查钥匙串是否已解锁后重试":
+            "✗ Не удалось сохранить учётные данные SMB в связку ключей — разблокируйте связку ключей и повторите",
         "读取 SMB 凭据失败，请重新输入密码并保存":
             "Не удалось прочитать учётные данные SMB — введите пароль заново и сохраните",
         "SFTP 服务未就绪：检查网络与服务器 SSH 端口":

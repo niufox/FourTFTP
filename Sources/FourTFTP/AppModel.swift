@@ -36,6 +36,7 @@ final class AppModel: ObservableObject {
             AppModel.shared.terminateChildren()
         }
         cleanStaleProcesses()
+        cleanStaleSMBState()
         buildMounts()
         startTimer()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
@@ -151,12 +152,16 @@ final class AppModel: ObservableObject {
 
     /// 保存一台服务器的凭据：SFTP 写 config.json + obscure rclone.conf（原样）；
     /// SMB 把密码存入 macOS 钥匙串并把 config.json 中该条目的 password 清空。
-    func persistServer(_ profile: ServerProfile, isNew: Bool) {
+    /// 返回 false 表示钥匙串写入失败，调用方必须阻断保存并保留表单密码。
+    @discardableResult
+    func persistServer(_ profile: ServerProfile, isNew: Bool) -> Bool {
         var p = profile
         let remoteName = Self.remoteName(for: p.id)
         if p.protocolType == .smb {
-            let saved = SMBKeychain.save(password: p.password, for: remoteName)
-            if !saved { appendLog("警告：SMB 凭据写入钥匙串失败") }
+            guard SMBKeychain.save(password: p.password, for: remoteName) else {
+                appendLog("SMB 凭据写入钥匙串失败：已阻断保存")
+                return false
+            }
             p.password = ""
         }
         if isNew {
@@ -166,29 +171,39 @@ final class AppModel: ObservableObject {
         }
         try? store.save()
         writeRcloneConf()
+        return true
     }
 
+    /// rclone obscure -：明文密码经 stdin 传入，不出现在 argv / ps 输出中。
     private func obscure(_ rclone: URL, _ password: String) -> String? {
         let p = Process()
         p.executableURL = rclone
-        p.arguments = ["obscure", password]
-        let pipe = Pipe()
-        p.standardOutput = pipe
+        p.arguments = ["obscure", "-"]
+        let input = Pipe()
+        let output = Pipe()
+        p.standardInput = input
+        p.standardOutput = output
+        p.standardError = FileHandle.nullDevice
         do { try p.run() } catch { return nil }
+        BoundedProcess.register(p)
+        defer { BoundedProcess.unregister(p) }
+        input.fileHandleForWriting.write(Data(password.utf8))
+        try? input.fileHandleForWriting.close()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        try? output.fileHandleForReading.close()
         p.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         let s = String(data: data, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return s.isEmpty ? nil : s
+        return p.terminationStatus == 0 && !s.isEmpty ? s : nil
     }
 
     // MARK: - 增删改
 
-    func addServer(_ profile: ServerProfile) {
+    func addServer(_ profile: ServerProfile) -> Bool {
         var p = profile
         p.webdavPort = nextFreePort()
-        persistServer(p, isNew: true)
-        guard let rclone = rcloneURL else { return }
+        guard persistServer(p, isNew: true) else { return false }
+        guard let rclone = rcloneURL else { return false }
 
         var used = Set<String>()
         for m in mounts { used.insert(m.slug.lowercased()) }
@@ -203,21 +218,23 @@ final class AppModel: ObservableObject {
         mounts.append(m)
         m.start()
         appendLog("添加服务器 \(p.displayName) slug=\(slug) port=\(p.webdavPort) proto=\(p.protocolType.rawValue)")
+        return true
     }
 
-    func updateServer(_ profile: ServerProfile) {
-        guard let idx = store.servers.firstIndex(where: { $0.id == profile.id }) else { return }
+    func updateServer(_ profile: ServerProfile) -> Bool {
+        guard let idx = store.servers.firstIndex(where: { $0.id == profile.id }) else { return false }
         var p = profile
         p.webdavPort = store.servers[idx].webdavPort
-        persistServer(p, isNew: false)
+        guard persistServer(p, isNew: false) else { return false }
 
-        guard let m = mounts.first(where: { $0.id == profile.id }) else { return }
+        guard let m = mounts.first(where: { $0.id == profile.id }) else { return true }
 
         var used = Set<String>()
         for other in mounts where other.id != profile.id { used.insert(other.slug.lowercased()) }
         let slug = uniqueSlug(p.slugBase, used: &used)
         m.apply(profile: p, slug: slug)
         appendLog("更新服务器 \(p.displayName) slug=\(slug) proto=\(p.protocolType.rawValue)")
+        return true
     }
 
     func removeServer(id: UUID) {
@@ -226,9 +243,7 @@ final class AppModel: ObservableObject {
         store.servers.removeAll { $0.id == id }
         try? store.save()
         writeRcloneConf()
-        if m.profile.protocolType == .smb {
-            SMBKeychain.delete(for: Self.remoteName(for: id))
-        }
+        // 钥匙串与 smb-home 清理统一由 shutdownSync 末尾执行，避免重复删除与竞态
         DispatchQueue.global().async {
             m.shutdownSync()
         }
@@ -238,7 +253,7 @@ final class AppModel: ObservableObject {
     func renameServer(id: UUID, to name: String) {
         guard var p = store.servers.first(where: { $0.id == id }) else { return }
         p.name = name
-        updateServer(p)
+        _ = updateServer(p)
     }
 
     func reconnectAll() {
@@ -247,7 +262,7 @@ final class AppModel: ObservableObject {
 
     // MARK: - 残留进程清理
 
-    /// app 被强杀后 rclone / dns-sd 会变成孤儿并占着端口，启动时收尸
+    /// 启动时清理残留：孤儿 rclone / dns-sd、smb-home-* 密码行、~/Mounts 孤儿 smbfs 挂载与桌面软链
     private func cleanStaleProcesses() {
         // 只杀本 app 自带的 rclone（路径唯一，不影响系统里的其它 rclone）
         let marker = "4T FTP.app/Contents/Resources/rclone serve webdav"
@@ -289,7 +304,16 @@ final class AppModel: ObservableObject {
             .compactMap { Int32($0.trimmingCharacters(in: .whitespaces)) }
     }
 
-    /// 退出时把子进程一起带走
+    /// 启动时清理异常退出 / 强杀残留的隔离 HOME 密码行与孤儿 smbfs 挂载、桌面软链。
+    /// 绝不清掉用户已手动挂载的其它 smbfs 卷：只处理本 app 管理的 ~/Mounts 与桌面软链。
+    private func cleanStaleSMBState() {
+        let template = ProtocolLogic.smbfsRcfile(host: "", port: 445)
+        let n = SMBHomeFiles.cleanStaleSMBHomes(in: AppStore.supportDir, template: template)
+        if n > 0 { appendLog("清理 smb-home 残留目录 \(n) 处") }
+        ServerMount.cleanOrphanSMBMounts(log: { [weak self] in self?.appendLog($0) })
+    }
+
+    /// 退出时把子进程一起带走：先卸载已挂载卷，再一次性 killAll() 回收所有子进程
     func terminateChildren() {
         for m in mounts { m.terminateChildren() }
         BoundedProcess.killAll()

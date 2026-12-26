@@ -12,6 +12,7 @@ swiftc \
     Sources/FourTFTP/ProtocolLogic.swift \
     Sources/FourTFTP/AppConfig.swift \
     Sources/FourTFTP/Localization.swift \
+    Sources/FourTFTP/SMBKeychain.swift \
     tools/main.swift \
     -o "$BIN"
 
