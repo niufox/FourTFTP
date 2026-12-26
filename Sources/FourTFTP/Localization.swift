@@ -136,7 +136,47 @@ final class L10n {
         "本地服务启动失败": "Local service failed to start",
         "离线": "Offline",
         "服务就绪": "Service ready",
-        "未挂载": "Not mounted"
+        "未挂载": "Not mounted",
+
+        // SMB 原生挂载与错误提示
+        "SMB 共享名不能为空，请填写 NAS 上设置的共享名（例如 NIU）":
+            "SMB share name is required — enter the share configured on your NAS (e.g. NIU)",
+        "共享名不能是 IP 地址，请填写 NAS 上的共享名（例如 NIU），地址请填在「地址」栏":
+            "The share name cannot be an IP address — enter the NAS share name (e.g. NIU) and put the address in the Address field",
+        "共享名含非法字符（如 / \\ @ : 或 $），请只使用字母、数字、空格、._-() 或中文":
+            "The share name contains invalid characters (/ \\ @ : or $) — use only letters, digits, spaces, ._-() or Chinese",
+        "SMB 挂载失败：检查共享名、账号密码与 NAS 的 SMB 设置":
+            "SMB mount failed — check the share name, credentials, and SMB settings on your NAS",
+        "SMB 挂载超时，已终止以避免 Finder 卡死":
+            "SMB mount timed out and was stopped to keep Finder responsive",
+        "SMB 认证失败：检查用户名与密码（可重新编辑保存凭据）":
+            "SMB authentication failed — check username and password (edit and save to update credentials)",
+        "SMB 共享名或子目录不存在：检查 NAS 共享列表":
+            "SMB share or subfolder not found — check the share list on your NAS",
+        "SMB 连接超时：检查网络与 NAS 的 445 端口":
+            "SMB connection timed out — check the network and port 445 on your NAS",
+        "SMB 服务未就绪：检查 NAS 的 SMB 开关与 445 端口":
+            "SMB service unavailable — check the NAS SMB switch and port 445",
+        "SMB 未挂载，正在等待重试":
+            "SMB not mounted — waiting to retry",
+        "SMB 已挂载":
+            "SMB mounted",
+        "SMB 已自动挂载":
+            "SMB auto-mounted",
+        "SMB 已卸载":
+            "SMB unmounted",
+        "SMB 重连完成":
+            "SMB reconnected",
+        "SMB 重连失败":
+            "SMB reconnect failed",
+        "已保存 SMB 凭据到钥匙串":
+            "SMB credentials saved to Keychain",
+        "读取 SMB 凭据失败，请重新输入密码并保存":
+            "Could not read SMB credentials — re-enter the password and save",
+        "SFTP 服务未就绪：检查网络与服务器 SSH 端口":
+            "SFTP service unavailable — check the network and the server SSH port",
+        "SFTP 挂载失败：检查远端目录与账号密码":
+            "SFTP mount failed — check the remote path and credentials"
     ]
 
     // MARK: - 俄文
@@ -233,7 +273,47 @@ final class L10n {
         "本地服务启动失败": "Локальная служба не запустилась",
         "离线": "Не в сети",
         "服务就绪": "Служба готова",
-        "未挂载": "Не смонтировано"
+        "未挂载": "Не смонтировано",
+
+        // SMB 原生挂载与错误提示
+        "SMB 共享名不能为空，请填写 NAS 上设置的共享名（例如 NIU）":
+            "Укажите имя общего ресурса SMB (например, NIU) в настройках NAS",
+        "共享名不能是 IP 地址，请填写 NAS 上的共享名（例如 NIU），地址请填在「地址」栏":
+            "Имя ресурса не может быть IP-адресом: укажите имя ресурса NAS (например, NIU), а адрес — в поле «Адрес»",
+        "共享名含非法字符（如 / \\ @ : 或 $），请只使用字母、数字、空格、._-() 或中文":
+            "Недопустимые символы в имени ресурса (/ \\ @ : или $): используйте буквы, цифры, пробелы, ._-() или кириллицу",
+        "SMB 挂载失败：检查共享名、账号密码与 NAS 的 SMB 设置":
+            "Не удалось смонтировать SMB — проверьте имя ресурса, учётные данные и настройки SMB на NAS",
+        "SMB 挂载超时，已终止以避免 Finder 卡死":
+            "Монтирование SMB превысило время ожидания и остановлено, чтобы Finder не зависал",
+        "SMB 认证失败：检查用户名与密码（可重新编辑保存凭据）":
+            "Ошибка проверки подлинности SMB — проверьте имя пользователя и пароль (сохраните настройки заново)",
+        "SMB 共享名或子目录不存在：检查 NAS 共享列表":
+            "Ресурс или подпапка SMB не найдены — проверьте список общих ресурсов NAS",
+        "SMB 连接超时：检查网络与 NAS 的 445 端口":
+            "Превышено время подключения SMB — проверьте сеть и порт 445 на NAS",
+        "SMB 服务未就绪：检查 NAS 的 SMB 开关与 445 端口":
+            "Служба SMB недоступна — проверьте включённый SMB на NAS и порт 445",
+        "SMB 未挂载，正在等待重试":
+            "SMB не смонтировано — ожидание повторной попытки",
+        "SMB 已挂载":
+            "SMB смонтировано",
+        "SMB 已自动挂载":
+            "SMB смонтировано автоматически",
+        "SMB 已卸载":
+            "SMB размонтировано",
+        "SMB 重连完成":
+            "SMB переподключено",
+        "SMB 重连失败":
+            "Не удалось переподключить SMB",
+        "已保存 SMB 凭据到钥匙串":
+            "Учётные данные SMB сохранены в связке ключей",
+        "读取 SMB 凭据失败，请重新输入密码并保存":
+            "Не удалось прочитать учётные данные SMB — введите пароль заново и сохраните",
+        "SFTP 服务未就绪：检查网络与服务器 SSH 端口":
+            "Служба SFTP недоступна — проверьте сеть и SSH-порт сервера",
+        "SFTP 挂载失败：检查远端目录与账号密码":
+            "Не удалось смонтировать SFTP — проверьте удалённый каталог и учётные данные"
     ]
 }
 

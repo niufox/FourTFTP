@@ -1,4 +1,21 @@
 import Foundation
+import Darwin
+
+/// SMB 共享名校验失败原因（驱动三语可操作提示）
+enum SMBShareIssue: String, Equatable {
+    case empty
+    case looksLikeIP
+    case illegalChars
+
+    /// 中文原文键，由 L10n 翻译成当前语言
+    var messageKey: String {
+        switch self {
+        case .empty: return "SMB 共享名不能为空，请填写 NAS 上设置的共享名（例如 NIU）"
+        case .looksLikeIP: return "共享名不能是 IP 地址，请填写 NAS 上的共享名（例如 NIU），地址请填在「地址」栏"
+        case .illegalChars: return "共享名含非法字符（如 / \\ @ : 或 $），请只使用字母、数字、空格、._-() 或中文"
+        }
+    }
+}
 
 /// 服务器后端协议。rawValue 直接写入 config.json，缺省即 sftp（旧配置零迁移）。
 enum ServerProtocol: String, Codable, CaseIterable, Identifiable {
@@ -27,7 +44,8 @@ enum ProtocolLogic {
         }
     }
 
-    /// 生成一段 rclone.conf；密码必须已经过 rclone obscure 处理，本函数绝不接触明文密码。
+    /// 生成一段 rclone.conf；只用于 SFTP，SMB 不再经过 rclone。
+    /// 密码必须已经过 rclone obscure 处理，本函数绝不接触明文密码。
     static func rcloneConfSection(
         remoteName: String,
         proto: ServerProtocol,
@@ -36,85 +54,148 @@ enum ProtocolLogic {
         username: String,
         obscuredPassword: String
     ) -> String {
-        switch proto {
-        case .sftp:
-            // 与改动前逐字节一致，保证旧 SFTP 流程零回归
-            return """
-            [\(remoteName)]
-            type = sftp
-            host = \(host)
-            user = \(username)
-            port = \(port)
-            pass = \(obscuredPassword)
-            shell_type = unix
-            md5sum_command = md5sum
-            sha1sum_command = sha1sum
+        // 与改动前逐字节一致，保证旧 SFTP 流程零回归
+        return """
+        [\(remoteName)]
+        type = sftp
+        host = \(host)
+        user = \(username)
+        port = \(port)
+        pass = \(obscuredPassword)
+        shell_type = unix
+        md5sum_command = md5sum
+        sha1sum_command = sha1sum
 
-            """
-        case .smb:
-            // SMB 后端不认 shell_type / md5sum_command / sha1sum_command
-            return """
-            [\(remoteName)]
-            type = smb
-            host = \(host)
-            user = \(username)
-            port = \(port)
-            pass = \(obscuredPassword)
-
-            """
-        }
+        """
     }
 
-    /// 组装 rclone serve webdav 参数；SMB 下去掉 SFTP 专有的 --sftp-concurrency。
+    /// 组装 SFTP 的 rclone serve webdav 参数（SMB 不使用该函数，逐字节保持原样）。
     static func daemonArguments(
         remoteSpec: String,
         proto: ServerProtocol,
         confPath: String,
         webdavPort: Int
     ) -> [String] {
-        var args: [String] = [
+        [
             "serve", "webdav", remoteSpec,
             "--config", confPath,
             "--addr", "127.0.0.1:\(webdavPort)",
             "--vfs-cache-mode", "writes",
             "--vfs-cache-max-size", "50G",
             "--vfs-cache-max-age", "24h",
-            "--dir-cache-time", "15s"
-        ]
-        if proto == .sftp {
-            args += ["--sftp-concurrency", "8"]
-        }
-        args += [
+            "--dir-cache-time", "15s",
+            "--sftp-concurrency", "8",
             "--transfers", "8", "--checkers", "8",
             "--log-level", "INFO"
         ]
-        return args
     }
 
-    /// 构造 rclone 远端路径：SFTP 为 `<remote>:<remotePath>`，SMB 为 `<remote>:<share>[/<subpath>]`。
+    /// 构造 SFTP 远端路径：`<remote>:<remotePath>`（保持原有拼接方式，不改动用户已有的路径写法）。
     static func remoteSpec(
         remoteName: String,
         proto: ServerProtocol,
         share: String,
         remotePath: String
     ) -> String {
-        switch proto {
-        case .sftp:
-            // 保持原有拼接方式，不改动用户已有的路径写法
-            return "\(remoteName):\(remotePath)"
-        case .smb:
-            let cleanShare = share.trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let cleanSub = remotePath.trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            if cleanSub.isEmpty {
-                return "\(remoteName):\(cleanShare)"
-            }
-            return "\(remoteName):\(cleanShare)/\(cleanSub)"
-        }
+        "\(remoteName):\(remotePath)"
     }
 
-    /// 表单校验：SFTP 要求远程目录；SMB 要求共享名，共享内子目录可留空。
+    // MARK: - SMB 共享名校验与原生 smbfs 参数
+
+    /// SMB 共享名允许的字符集：字母、数字、空格、中文等 Unicode 字母，以及 `._-()`。
+    /// 拒绝路径分隔符、URL 分隔符、`@`、控制字符、USD 共享（`C$`）以及 IPv4/IPv6 地址。
+    private static let shareAllowed = CharacterSet.alphanumerics
+        .union(CharacterSet(charactersIn: " ._-()"))
+
+    /// 校验 SMB 共享名；失败原因用于三语可操作提示。
+    static func validateSMBShare(_ raw: String) -> SMBShareIssue? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if s.isEmpty { return .empty }
+        if isIPAddress(s) || isIPAddress(s.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))) {
+            return .looksLikeIP
+        }
+        if s == "." || s == ".." { return .illegalChars }
+        if s.hasSuffix("$") { return .illegalChars }
+        guard s.unicodeScalars.allSatisfy({ shareAllowed.contains($0) }) else {
+            return .illegalChars
+        }
+        guard s.count <= 80 else { return .illegalChars }
+        return nil
+    }
+
+    /// 判断字符串是否为 IPv4 或 IPv6 地址（含方括号写法），防止把主机 IP 当共享名。
+    static func isIPAddress(_ s: String) -> Bool {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return false }
+        // inet_pton 同时识别 IPv4 与 IPv6，不依赖 DNS
+        for family in [AF_INET, AF_INET6] {
+            var buf = [CChar](repeating: 0, count: 64)
+            if inet_pton(family, t, &buf) == 1 { return true }
+        }
+        return false
+    }
+
+    /// 拼接原生 smbfs 挂载 URL：`//user@host/share[/subpath]`，不含密码。
+    /// 端口非 445 时通过 nsmb.conf 的 [SERVER] addr=host:port 传递，不放进 argv。
+    static func smbfsMountSource(
+        host: String,
+        port: Int,
+        username: String,
+        share: String,
+        remotePath: String
+    ) -> String {
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+            .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)?
+            .replacingOccurrences(of: "/", with: "%2F")
+            .replacingOccurrences(of: "@", with: "%40") ?? ""
+        let cleanShare = share.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let cleanSub = remotePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let pctAllowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/@:$"))
+        let encShare = cleanShare.addingPercentEncoding(withAllowedCharacters: pctAllowed) ?? ""
+        let userPart = cleanUser.isEmpty ? "" : "\(cleanUser)@"
+        if cleanSub.isEmpty {
+            return "//\(userPart)\(cleanHost)/\(encShare)"
+        }
+        let sub = cleanSub.split(separator: "/")
+            .map { String($0).addingPercentEncoding(withAllowedCharacters: pctAllowed) ?? "" }
+            .joined(separator: "/")
+        return "//\(userPart)\(cleanHost)/\(encShare)/\(sub)"
+    }
+
+    /// 构造 mount_smbfs 命令参数；不含明文密码、不含代理环境变量。
+    /// `-N` 禁止密码提示，`-o nobrowse,soft` 避免 Finder 卡死，并复用系统已建立的会话。
+    static func smbfsArguments(mountSource: String, mountPoint: String) -> [String] {
+        ["-N", "-o", "nobrowse,soft", mountSource, mountPoint]
+    }
+
+    /// 为 smbfs 构造隔离的 nsmb.conf（供 HOME 重定向给 SMBClient 读取）。
+    /// 内容只有连接参数，绝不含密码；自定义端口放在 [SERVER] addr=host:port。
+    static func smbfsRcfile(host: String, port: Int) -> String {
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        var lines = ["[default]", "minauth=ntlmv2", "soft=yes", "notify_off=yes"]
+        if port > 0 && port != 445 {
+            lines += ["", "[\(cleanHost)]", "addr=\(cleanHost):\(port)", "port445=no_netbios"]
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Keychain 凭据项的服务名/账号名，按服务器 UUID 稳定生成。
+    static func keychainService(for remoteName: String) -> String {
+        "com.niufox.fourtftp.smb.\(remoteName)"
+    }
+
+    /// Keychain 账号名（仅标识用，不写入明文密码）。
+    static func keychainAccount(for remoteName: String) -> String {
+        "smb-\(remoteName)"
+    }
+
+    /// 表单校验：SFTP 要求远程目录；SMB 要求合法共享名，共享内子目录可留空。
     static func isValid(
         proto: ServerProtocol,
         host: String,
@@ -131,7 +212,7 @@ enum ProtocolLogic {
         case .sftp:
             return !remotePath.trimmingCharacters(in: .whitespaces).isEmpty
         case .smb:
-            return !share.trimmingCharacters(in: .whitespaces).isEmpty
+            return validateSMBShare(share) == nil
         }
     }
 

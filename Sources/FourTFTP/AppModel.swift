@@ -121,16 +121,17 @@ final class AppModel: ObservableObject {
         return p
     }
 
-    /// 把全部服务器写进一份 rclone.conf（密码用 rclone obscure 加密）
+    /// 把全部服务器写进一份 rclone.conf（仅 SFTP；密码用 rclone obscure 加密）。
+    /// SMB 不走 rclone，绝不把 SMB 凭据写进 rclone.conf 或 config.json。
     @discardableResult
     func writeRcloneConf() -> Bool {
         guard let rclone = rcloneURL else { return false }
         var body = ""
-        for p in store.servers where p.isValid {
+        for p in store.servers where p.protocolType == .sftp && p.isValid {
             guard let obscured = obscure(rclone, p.password) else { continue }
             body += ProtocolLogic.rcloneConfSection(
                 remoteName: Self.remoteName(for: p.id),
-                proto: p.protocolType,
+                proto: .sftp,
                 host: p.host,
                 port: p.port,
                 username: p.username,
@@ -146,6 +147,25 @@ final class AppModel: ObservableObject {
             appendLog("写 rclone.conf 失败: \(error)")
             return false
         }
+    }
+
+    /// 保存一台服务器的凭据：SFTP 写 config.json + obscure rclone.conf（原样）；
+    /// SMB 把密码存入 macOS 钥匙串并把 config.json 中该条目的 password 清空。
+    func persistServer(_ profile: ServerProfile, isNew: Bool) {
+        var p = profile
+        let remoteName = Self.remoteName(for: p.id)
+        if p.protocolType == .smb {
+            let saved = SMBKeychain.save(password: p.password, for: remoteName)
+            if !saved { appendLog("警告：SMB 凭据写入钥匙串失败") }
+            p.password = ""
+        }
+        if isNew {
+            store.servers.append(p)
+        } else if let idx = store.servers.firstIndex(where: { $0.id == p.id }) {
+            store.servers[idx] = p
+        }
+        try? store.save()
+        writeRcloneConf()
     }
 
     private func obscure(_ rclone: URL, _ password: String) -> String? {
@@ -167,9 +187,7 @@ final class AppModel: ObservableObject {
     func addServer(_ profile: ServerProfile) {
         var p = profile
         p.webdavPort = nextFreePort()
-        store.servers.append(p)
-        try? store.save()
-        writeRcloneConf()
+        persistServer(p, isNew: true)
         guard let rclone = rcloneURL else { return }
 
         var used = Set<String>()
@@ -184,22 +202,22 @@ final class AppModel: ObservableObject {
                             logURL: logURL)
         mounts.append(m)
         m.start()
-        appendLog("添加服务器 \(p.displayName) slug=\(slug) port=\(p.webdavPort)")
+        appendLog("添加服务器 \(p.displayName) slug=\(slug) port=\(p.webdavPort) proto=\(p.protocolType.rawValue)")
     }
 
     func updateServer(_ profile: ServerProfile) {
         guard let idx = store.servers.firstIndex(where: { $0.id == profile.id }) else { return }
-        store.servers[idx] = profile
-        try? store.save()
-        writeRcloneConf()
+        var p = profile
+        p.webdavPort = store.servers[idx].webdavPort
+        persistServer(p, isNew: false)
 
         guard let m = mounts.first(where: { $0.id == profile.id }) else { return }
 
         var used = Set<String>()
         for other in mounts where other.id != profile.id { used.insert(other.slug.lowercased()) }
-        let slug = uniqueSlug(profile.slugBase, used: &used)
-        m.apply(profile: profile, slug: slug)
-        appendLog("更新服务器 \(profile.displayName) slug=\(slug)")
+        let slug = uniqueSlug(p.slugBase, used: &used)
+        m.apply(profile: p, slug: slug)
+        appendLog("更新服务器 \(p.displayName) slug=\(slug) proto=\(p.protocolType.rawValue)")
     }
 
     func removeServer(id: UUID) {
@@ -208,6 +226,9 @@ final class AppModel: ObservableObject {
         store.servers.removeAll { $0.id == id }
         try? store.save()
         writeRcloneConf()
+        if m.profile.protocolType == .smb {
+            SMBKeychain.delete(for: Self.remoteName(for: id))
+        }
         DispatchQueue.global().async {
             m.shutdownSync()
         }
@@ -271,6 +292,7 @@ final class AppModel: ObservableObject {
     /// 退出时把子进程一起带走
     func terminateChildren() {
         for m in mounts { m.terminateChildren() }
+        BoundedProcess.killAll()
     }
 
     // MARK: - 周期

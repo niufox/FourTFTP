@@ -237,9 +237,10 @@ struct SettingsView: View {
                     }
                     GridRow {
                         label("")
-                        Text(L("共享名由 NAS 决定，不填会连不上；可在后面填共享内子目录。"))
+                        Text(shareHint)
                             .font(.caption)
-                            .foregroundColor(.secondary)
+                            .foregroundColor(shareIssue == nil ? .secondary : .red)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 GridRow {
@@ -279,7 +280,7 @@ struct SettingsView: View {
 
             HStack(spacing: 10) {
                 Button(testing ? L("测试中…") : L("测试连接")) { testConnection() }
-                    .disabled(testing || draft.host.isEmpty)
+                    .disabled(testing || !canTest)
                 Text(testResult)
                     .font(.caption)
                     .foregroundColor(testResult.hasPrefix("✓") ? .green : .secondary)
@@ -304,12 +305,6 @@ struct SettingsView: View {
         .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 
-    private var protocolUnreachableHint: String {
-        draft.protocolType == .smb
-            ? L("✗ 连不上 SMB：检查 445 端口、NAS 的 SMB 开关与账号密码")
-            : L("✗ 连不上，检查地址/端口/网络")
-    }
-
     private func label(_ s: String) -> some View {
         Text(s)
             .frame(width: 64, alignment: .trailing)
@@ -324,10 +319,24 @@ struct SettingsView: View {
         return LF("「%@」，挂载在 ~/Mounts 并出现在桌面", draft.displayName)
     }
 
+    private var shareIssue: SMBShareIssue? {
+        draft.protocolType == .smb ? ProtocolLogic.validateSMBShare(draft.smbShare) : nil
+    }
+
+    private var shareHint: String {
+        if let issue = shareIssue { return L(issue.messageKey) }
+        return L("共享名由 NAS 决定，不填会连不上；可在后面填共享内子目录。")
+    }
+
     private var canSave: Bool {
         var p = draft
         p.name = p.name.trimmingCharacters(in: .whitespaces)
+        p.smbShare = p.smbShare.trimmingCharacters(in: .whitespacesAndNewlines)
         return p.isValid
+    }
+
+    private var canTest: Bool {
+        !draft.host.trimmingCharacters(in: .whitespaces).isEmpty && shareIssue == nil
     }
 
     // MARK: 动作
@@ -335,6 +344,8 @@ struct SettingsView: View {
     private func load(_ id: UUID) {
         guard let m = model.mounts.first(where: { $0.id == id }) else { return }
         draft = m.profile
+        // SMB 密码由钥匙串管理，表单留空表示沿用已保存凭据；SFTP 保持原有行为
+        if draft.protocolType == .smb { draft.password = "" }
         editingExisting = true
         testResult = ""
     }
@@ -360,6 +371,11 @@ struct SettingsView: View {
         p.username = p.username.trimmingCharacters(in: .whitespaces)
         p.remotePath = p.remotePath.trimmingCharacters(in: .whitespaces)
         p.name = p.name.trimmingCharacters(in: .whitespaces)
+        p.smbShare = p.smbShare.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 编辑已有 SMB 且密码留空时，沿用钥匙串中的原凭据
+        if p.protocolType == .smb && p.password.isEmpty && editingExisting {
+            p.password = SMBKeychain.read(for: AppModel.remoteName(for: p.id)) ?? ""
+        }
 
         if editingExisting {
             model.updateServer(p)
@@ -367,8 +383,15 @@ struct SettingsView: View {
             model.addServer(p)
             editingExisting = true
         }
+        // 不在内存中保留明文密码（仅 SMB；SFTP 表单继续照常回填）
+        if p.protocolType == .smb {
+            p.password = ""
+            draft.password = ""
+        }
         selectedID = p.id
-        testResult = L("✓ 已保存，正在连接…")
+        testResult = p.protocolType == .smb
+            ? L("已保存 SMB 凭据到钥匙串")
+            : L("✓ 已保存，正在连接…")
     }
 
     private func deleteSelected() {
@@ -401,28 +424,24 @@ struct SettingsView: View {
         testResult = ""
         let h = draft.host.trimmingCharacters(in: .whitespaces)
         let p = draft.port
+        let proto = draft.protocolType
         DispatchQueue.global().async {
             let ok = Self.probe(h, p)
             DispatchQueue.main.async {
                 testing = false
-                testResult = ok ? L("✓ 端口可达") : protocolUnreachableHint
+                testResult = ok ? L("✓ 端口可达") : L(proto == .smb
+                    ? "✗ 连不上 SMB：检查 445 端口、NAS 的 SMB 开关与账号密码"
+                    : "✗ 连不上，检查地址/端口/网络")
             }
         }
     }
 
     private static func probe(_ host: String, _ port: Int) -> Bool {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/nc")
-        p.arguments = ["-z", "-G", "3", "-w", "3", host, "\(port)"]
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        var env = ProcessInfo.processInfo.environment
-        for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
-            env.removeValue(forKey: k)
-        }
-        p.environment = env
-        do { try p.run() } catch { return false }
-        p.waitUntilExit()
-        return p.terminationStatus == 0
+        let r = BoundedProcess.run(
+            executable: "/usr/bin/nc",
+            arguments: ["-z", "-G", "3", "-w", "3", host, "\(port)"],
+            timeout: 6
+        )
+        return r.status == 0 && !r.timedOut
     }
 }

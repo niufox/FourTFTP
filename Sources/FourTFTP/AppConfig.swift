@@ -8,6 +8,7 @@ struct ServerProfile: Codable, Identifiable, Equatable {
     var host: String = ""
     var port: Int = 22
     var username: String = ""
+    /// SFTP 密码（SMB 不使用此字段：SMB 凭据只存 macOS 钥匙串，绝不写入 config.json）
     var password: String = ""
     /// 后端协议；缺省 sftp，保证旧 config.json 零迁移兼容
     var protocolType: ServerProtocol = .sftp
