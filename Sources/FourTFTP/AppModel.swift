@@ -36,9 +36,14 @@ final class AppModel: ObservableObject {
             AppModel.shared.terminateChildren()
         }
         cleanStaleProcesses()
+        // 启动清理只读 store 与挂载状态，不得访问 AppModel.shared（dispatch_once 重入会 SIGTRAP）。
         cleanStaleSMBState()
         buildMounts()
         startTimer()
+        // 孤儿挂载的 umount 可能阻塞，推迟到 shared 初始化完成后的后台队列执行。
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.cleanOrphanSMBMountsAsync()
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             self?.startAll()
         }
@@ -103,14 +108,7 @@ final class AppModel: ObservableObject {
     }
 
     private func uniqueSlug(_ base: String, used: inout Set<String>) -> String {
-        var candidate = base
-        var n = 2
-        while used.contains(candidate.lowercased()) {
-            candidate = "\(base)-\(n)"
-            n += 1
-        }
-        used.insert(candidate.lowercased())
-        return candidate
+        ProtocolLogic.uniqueSlug(base, used: &used)
     }
 
     private func nextFreePort(used: Set<Int> = []) -> Int {
@@ -304,13 +302,23 @@ final class AppModel: ObservableObject {
             .compactMap { Int32($0.trimmingCharacters(in: .whitespaces)) }
     }
 
-    /// 启动时清理异常退出 / 强杀残留的隔离 HOME 密码行与孤儿 smbfs 挂载、桌面软链。
-    /// 绝不清掉用户已手动挂载的其它 smbfs 卷：只处理本 app 管理的 ~/Mounts 与桌面软链。
+    /// 启动时清理异常退出 / 强杀残留的隔离 HOME 密码行。
+    /// 绝不在 AppModel.shared 的 dispatch_once 内访问 AppModel.shared，也不在主线程 umount。
     private func cleanStaleSMBState() {
         let template = ProtocolLogic.smbfsRcfile(host: "", port: 445)
         let n = SMBHomeFiles.cleanStaleSMBHomes(in: AppStore.supportDir, template: template)
         if n > 0 { appendLog("清理 smb-home 残留目录 \(n) 处") }
-        ServerMount.cleanOrphanSMBMounts(log: { [weak self] in self?.appendLog($0) })
+    }
+
+    /// 在 shared 初始化完成后于后台有界清理 ~/Mounts 下孤儿 smbfs 挂载与桌面软链。
+    private func cleanOrphanSMBMountsAsync() {
+        let configured = Set(store.servers
+            .filter { $0.protocolType == .smb }
+            .map { $0.slugBase.lowercased() })
+        ServerMount.cleanOrphanSMBMounts(
+            configuredSlugs: configured,
+            log: { [weak self] in self?.appendLog($0) }
+        )
     }
 
     /// 退出时把子进程一起带走：先卸载已挂载卷，再一次性 killAll() 回收所有子进程
@@ -347,10 +355,20 @@ final class AppModel: ObservableObject {
 
     func appendLog(_ s: String) {
         let line = "[\(ISO8601DateFormatter().string(from: Date()))] \(s)\n"
-        if let h = try? FileHandle(forWritingTo: logURL) {
-            h.seekToEndOfFile()
-            h.write(Data(line.utf8))
-            try? h.close()
+        let data = Data(line.utf8)
+        let path = logURL.path
+        // 启动清理与并发挂载线程可能同时写日志：O_APPEND 单 write 避免 seekToEndOfFile 竞态丢行
+        let fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+        guard fd >= 0 else { return }
+        defer { _ = close(fd) }
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            while offset < raw.count {
+                let n = write(fd, base.advanced(by: offset), raw.count - offset)
+                if n <= 0 { break }
+                offset += n
+            }
         }
     }
 

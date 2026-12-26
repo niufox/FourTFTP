@@ -13,11 +13,18 @@ enum BoundedProcess {
     private static let lock = NSLock()
     private static var active: [Int32: Process] = [:]
 
-    /// 注册进程到全局 active 表（所有 Process 都必须经过这里）
+    /// 注册进程到全局 active 表（所有 Process 都必须经过这里）；退出后自动注销，避免陈旧 PID 复用误杀
     static func register(_ p: Process) {
+        let pid = p.processIdentifier
         lock.lock()
-        active[p.processIdentifier] = p
+        active[pid] = p
         lock.unlock()
+        DispatchQueue.global(qos: .utility).async {
+            p.waitUntilExit()
+            lock.lock()
+            if active[pid] === p { active.removeValue(forKey: pid) }
+            lock.unlock()
+        }
     }
 
     static func unregister(_ p: Process) {

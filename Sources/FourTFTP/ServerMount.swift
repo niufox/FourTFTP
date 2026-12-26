@@ -32,9 +32,10 @@ final class ServerMount: ObservableObject, Identifiable {
     private var started = false
     private var daemonStdout: FileHandle?
 
-    /// SMB 密码已写入 nsmb.conf 的截止时刻，用于尽早原子擦除
-    private var smbPasswordDeadline: Date = .distantPast
-    private let smbPasswordWindow: TimeInterval = 0.4
+    /// SMB 密码在 nsmb.conf 中的生命周期：进程存活期间保留，认证完成/进程退出/超时后尽早原子擦除。
+    /// 由 queue 串行访问，避免固定延迟擦除过早导致认证失败或过晚导致明文残留。
+    private var smbPasswordMountPID: Int32 = 0
+    private var smbPasswordScrubbed = false
 
     init(profile: ServerProfile, slug: String, remoteName: String,
          confURL: URL, rcloneURL: URL, logURL: URL) {
@@ -61,6 +62,9 @@ final class ServerMount: ObservableObject, Identifiable {
     }
 
     static let expectedFSTypes: Set<String> = ["webdav", "smbfs"]
+    private static let smbMountTimeout: TimeInterval = 20
+    /// 凭据擦除超时兜底：认证/挂载始终未完成或 mount_smbfs 成为孤儿进程时的最长明文驻留时间
+    private static let smbPasswordTimeout: TimeInterval = 10
 
     var isSMB: Bool { profile.protocolType == .smb }
     var mountPoint: String { "\(Self.mountsRoot)/\(slug)" }
@@ -232,7 +236,7 @@ final class ServerMount: ObservableObject, Identifiable {
             self.checking = true
             defer { self.checking = false }
             self.tickCount += 1
-            self.scrubSMBPasswordIfExpired()
+            self.scrubSMBPasswordIfMountFinished()
 
             let srv = self.probeServer()
             let isMounted = self.isVolumeMounted()
@@ -391,22 +395,44 @@ final class ServerMount: ObservableObject, Identifiable {
         return SMBHomeFiles.writeAtomic(content, to: smbRcURL)
     }
 
-    /// 把 nsmb.conf 原子覆写为无密码模板
+    /// 按真实认证/挂载状态把 nsmb.conf 原子覆写为无密码模板（仅 queue 内调用）。
     private func scrubSMBPassword() {
         guard isSMB else { return }
-        smbPasswordDeadline = .distantPast
+        smbPasswordMountPID = 0
+        smbPasswordScrubbed = true
         _ = writeSMBRcfile()
     }
 
-    private func scrubSMBPasswordIfExpired() {
-        guard isSMB, smbPasswordDeadline != .distantPast, Date() >= smbPasswordDeadline else { return }
-        scrubSMBPassword()
+    /// 确认 mount_smbfs 退出或认证成功后立即擦除，不再等待固定 0.4s 窗口。
+    /// 检测到 mount_smbfs 仍在认证时启动有界超时兜底，防止孤儿进程导致密码长期落盘。
+    private func scrubSMBPasswordIfMountFinished() {
+        guard isSMB, smbPasswordMountPID != 0, !smbPasswordScrubbed else { return }
+        if !Self.isProcessAlive(smbPasswordMountPID) || isVolumeMounted() {
+            scrubSMBPassword()
+            return
+        }
+        let pid = smbPasswordMountPID
+        let deadline = Date().addingTimeInterval(Self.smbPasswordTimeout)
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.smbPasswordTimeout) { [weak self] in
+            self?.queue.async {
+                guard self?.smbPasswordMountPID == pid, !(self?.smbPasswordScrubbed ?? true) else { return }
+                if !Self.isProcessAlive(pid) || (self?.isVolumeMounted() ?? false) || Date() >= deadline {
+                    self?.scrubSMBPassword()
+                }
+            }
+        }
     }
 
     private func clearSMBPasswordNow() {
         guard isSMB else { return }
-        _ = writeSMBRcfile()
-        smbPasswordDeadline = .distantPast
+        if smbPasswordMountPID != 0 { kill(smbPasswordMountPID, SIGTERM) }
+        scrubSMBPassword()
+    }
+
+    /// 有界探测进程是否存活（kill(pid, 0)），避免把已退出进程误判为仍在认证
+    private static func isProcessAlive(_ pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
+        return kill(pid, 0) == 0 || errno == EPERM
     }
 
     /// SMB 真实健康检查：挂载点存在且为 smbfs，并且有界可读。
@@ -534,7 +560,7 @@ final class ServerMount: ObservableObject, Identifiable {
     }
 
     /// 原生 smbfs 挂载：密码只从钥匙串读入，0600 原子写隔离 HOME 的 nsmb.conf，
-    /// 启动 mount_smbfs 后 0.4 秒内原子覆写为无密码模板，并在退出时再次兜底擦除；
+    /// mount_smbfs 认证完成/进程退出后立即原子覆写为无密码模板，并有超时与退出兜底；
     /// 子进程 argv 与环境变量中没有任何密码，不使用未证实有效的 NSMB_CONF。
     private func doSMBMount() -> Bool {
         guard let password = SMBKeychain.read(for: remoteName), !password.isEmpty else {
@@ -576,12 +602,13 @@ final class ServerMount: ObservableObject, Identifiable {
             return false
         }
         BoundedProcess.register(p)
-        // mount_smbfs 启动后尽早覆写无密码模板（macOS SMBClient 已读入或在认证期前读取）
-        smbPasswordDeadline = Date().addingTimeInterval(smbPasswordWindow)
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + smbPasswordWindow) { [weak self] in
-            self?.scrubSMBPasswordIfExpired()
-        }
-        let r = BoundedProcess.waitForExit(p, timeout: 20)
+        // 记录真实 mount_smbfs PID：进程退出/认证成功后立即擦除，超时兜底防止孤儿进程留密码。
+        smbPasswordMountPID = p.processIdentifier
+        smbPasswordScrubbed = false
+        scrubSMBPasswordIfMountFinished()
+        let r = BoundedProcess.waitForExit(p, timeout: Self.smbMountTimeout)
+        // 进程已确认退出（或超时被终止）：此时立即擦除，不再等任何固定延迟
+        scrubSMBPassword()
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         try? pipe.fileHandleForReading.close()
         try? pipe.fileHandleForWriting.close()
@@ -749,12 +776,13 @@ final class ServerMount: ObservableObject, Identifiable {
 
     /// 启动时孤儿检查：~/Mounts 下非本 app 配置管理的 smbfs 挂载卸载，
     /// 并清理桌面上指向这些挂载点的残留软链。不触碰用户手动挂载的其它卷。
-    static func cleanOrphanSMBMounts(knownSlugs: Set<String> = [],
+    /// 必须在后台队列调用：umount 可能阻塞，绝不在主线程或单例初始化期间执行。
+    static func cleanOrphanSMBMounts(configuredSlugs: Set<String> = [],
                                      log: @escaping (String) -> Void = { _ in }) {
         let fm = FileManager.default
         let mountsRoot = Self.mountsRoot
-        var configuredSlugs = knownSlugs
-        for p in AppModel.shared.store.servers { configuredSlugs.insert(p.slugBase.lowercased()) }
+        // 统一命名：配置里的 slugBase 与实际挂载点名（uniqueSlug 唯一化后缀）用同一判定
+        let known = Set(configuredSlugs.map { $0.lowercased() })
         guard let entries = try? fm.contentsOfDirectory(atPath: mountsRoot) else { return }
         for name in entries {
             let path = "\(mountsRoot)/\(name)"
@@ -766,7 +794,7 @@ final class ServerMount: ObservableObject, Identifiable {
             }
             guard type == "smbfs" else { continue }
             // 仍在当前配置中的挂载由 ServerMount 自己管理
-            if configuredSlugs.contains(name.lowercased()) { continue }
+            if ProtocolLogic.isManagedSMBMount(name: name, configuredSlugs: known) { continue }
             log("清理孤儿 smbfs 挂载 \(path)")
             forceUnmount(path: path)
             removeDesktopAliasesPointing(to: path)
@@ -816,10 +844,20 @@ final class ServerMount: ObservableObject, Identifiable {
 
     private func appendLog(_ s: String) {
         let line = "[\(ISO8601DateFormatter().string(from: Date()))] [\(slug)] \(s)\n"
-        if let h = try? FileHandle(forWritingTo: logURL) {
-            h.seekToEndOfFile()
-            h.write(Data(line.utf8))
-            try? h.close()
+        let data = Data(line.utf8)
+        let path = logURL.path
+        // 多台 ServerMount 并发写日志：O_APPEND 单 write 避免 seekToEndOfFile 竞态丢行
+        let fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+        guard fd >= 0 else { return }
+        defer { _ = close(fd) }
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            while offset < raw.count {
+                let n = write(fd, base.advanced(by: offset), raw.count - offset)
+                if n <= 0 { break }
+                offset += n
+            }
         }
     }
 

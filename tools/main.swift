@@ -477,6 +477,35 @@ check(SMBHomeFiles.isPrivateFile(staleCleanHome, mode: 0o700), "P1-4 无密码�
 checkEqual((try? String(contentsOf: staleCleanHome.appendingPathComponent("Library/Preferences/nsmb.conf"), encoding: .utf8)) ?? "",
            tmpl, "P1-4 无密码残留目录 nsmb.conf 保持模板")
 
+// MARK: - 10b. 统一挂载点命名与孤儿清理判定（P0/P1）
+
+var usedSlugs: Set<String> = []
+checkEqual(ProtocolLogic.uniqueSlug("NAS", used: &usedSlugs), "NAS", "首次唯一化保留原始 slug")
+checkEqual(ProtocolLogic.uniqueSlug("NAS", used: &usedSlugs), "NAS-2", "重名追加 -2，与真实挂载点一致")
+checkEqual(ProtocolLogic.uniqueSlug("NAS", used: &usedSlugs), "NAS-3", "第三个重名追加 -3")
+checkEqual(ProtocolLogic.uniqueSlug("nas", used: &usedSlugs), "nas-4", "唯一化不区分大小写")
+checkEqual(ProtocolLogic.smbManagedSlug(fromMountPoint: "/Users/x/Mounts/NAS-2"), "NAS-2",
+           "从真实挂载点提取受管挂载名")
+checkEqual(ProtocolLogic.smbManagedSlug(fromMountPoint: "/Users/x/Mounts/NAS/"), "NAS",
+           "挂载点尾斜杠不影响挂载名提取")
+checkEqual(ProtocolLogic.smbManagedSlug(fromMountPoint: "/Users/x/Other/NAS"), nil,
+           "非 ~/Mounts 下的路径不受本 app 管理")
+checkEqual(ProtocolLogic.smbManagedSlug(fromMountPoint: "/Users/x/Mounts"), nil,
+           "Mounts 根目录本身不是挂载名")
+let configured = Set(["nas", "photos"])
+check(ProtocolLogic.isManagedSMBMount(name: "NAS", configuredSlugs: configured),
+      "统一判定命中配置原始名（忽略大小写）")
+check(ProtocolLogic.isManagedSMBMount(name: "NAS-2", configuredSlugs: configured),
+      "统一判定命中唯一化后缀 -2，避免误卸仍在配置的挂载")
+check(ProtocolLogic.isManagedSMBMount(name: "PHOTOS-10", configuredSlugs: configured),
+      "统一判定命中数字后缀")
+check(!ProtocolLogic.isManagedSMBMount(name: "NAS-orphan", configuredSlugs: configured),
+      "非数字后缀的旧孤儿挂载仍会被清理")
+check(!ProtocolLogic.isManagedSMBMount(name: "OtherShare", configuredSlugs: configured),
+      "未配置的孤儿挂载会被清理")
+check(!ProtocolLogic.isManagedSMBMount(name: "NAS2", configuredSlugs: configured),
+      "无连字符的相似名称不会误判为受管")
+
 // MARK: - 11. 上下文检查：P1-5 / P1-6 / P1-7 / P1-8
 
 let smbMountSrc = (try? String(contentsOfFile: "Sources/FourTFTP/ServerMount.swift", encoding: .utf8)) ?? ""
@@ -494,15 +523,33 @@ check(smbMountSrc.contains("let env = [\"HOME\": smbHomeURL.path]"),
       "P1-1 移除未证实有效的 NSMB_CONF 环境变量")
 check(smbMountSrc.contains("SMBHomeFiles.writeAtomic"), "P1-1 使用 0600 原子覆写而非 appendFileIfNeeded")
 check(!smbMountSrc.contains("appendFileIfNeeded"), "P1-1 删除非原子追加函数")
-check(smbMountSrc.contains("smbPasswordDeadline = Date().addingTimeInterval(smbPasswordWindow)"),
-      "P1-1 mount_smbfs 启动后尽早原子擦除密码行")
-check(smbMountSrc.contains("defer { scrubSMBPassword() }"), "P1-1 defer 兜底擦除密码行")
+check(!smbMountSrc.contains("smbPasswordDeadline"), "P1 修复移除固定 0.4s 擦除延迟")
+check(smbMountSrc.contains("smbPasswordMountPID = p.processIdentifier"),
+      "P1 凭据擦除基于真实 mount_smbfs PID")
+check(smbMountSrc.contains("scrubSMBPasswordIfMountFinished()"),
+      "P1 挂载完成/进程退出时立即擦除密码")
+check(smbMountSrc.contains("BoundedProcess.waitForExit(p, timeout: Self.smbMountTimeout)\n        // 进程已确认退出（或超时被终止）：此时立即擦除，不再等任何固定延迟\n        scrubSMBPassword()"),
+      "P1 mount_smbfs 退出后无条件擦除密码（含超时兜底）")
+check(smbMountSrc.contains("Self.isProcessAlive(pid)"), "P1 用真实进程存活状态判定认证期")
+check(smbMountSrc.contains("DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.smbPasswordTimeout)"),
+      "P1 孤儿进程超时兜底擦除密码")
+check(smbMountSrc.contains("if smbPasswordMountPID != 0 { kill(smbPasswordMountPID, SIGTERM) }"),
+      "P1 退出清理时终止仍在认证期的 mount_smbfs")
+check(!smbMountSrc.contains("AppModel.shared"), "P0 cleanOrphanSMBMounts 不重入 AppModel.shared")
+check(smbMountSrc.contains("static func cleanOrphanSMBMounts(configuredSlugs: Set<String>"),
+      "P1 孤儿挂载清理显式接收配置 slug 集合")
+check(smbMountSrc.contains("ProtocolLogic.isManagedSMBMount(name: name, configuredSlugs: known)"),
+      "P1 孤儿挂载清理使用统一命名规则判定")
+check(smbMountSrc.contains("必须在后台队列调用：umount 可能阻塞"),
+      "P1 孤儿挂载 umount 在后台有界执行")
 check(smbMountSrc.contains("SMB 已卸载"), "P2-2 SMB 卸载分支使用专用三语文案")
 check(smbMountSrc.contains("func terminateChildren() {\n        if isVolumeMounted()"),
       "P1-7 退出前先 umount 再杀子进程")
 
 let boundedSrc = (try? String(contentsOfFile: "Sources/FourTFTP/BoundedProcess.swift", encoding: .utf8)) ?? ""
-check(boundedSrc.contains("active[p.processIdentifier] = p"), "P1-7 所有 Process 注册到 active")
+check(boundedSrc.contains("active[pid] = p"), "P1-7 所有 Process 注册到 active")
+check(boundedSrc.contains("if active[pid] === p { active.removeValue(forKey: pid) }"),
+      "P1-7 进程退出后自动注销，避免 PID 复用误杀")
 check(boundedSrc.contains("p.terminate()") && boundedSrc.contains("kill(pid, SIGKILL)"),
       "P1-7 超时 SIGTERM→SIGKILL")
 check(boundedSrc.contains("terminateAndReap"), "P1-7 确认进程退出")
@@ -513,7 +560,16 @@ let appModelSrc = (try? String(contentsOfFile: "Sources/FourTFTP/AppModel.swift"
 check(appModelSrc.contains("guard SMBKeychain.save(password: p.password, for: remoteName) else"),
       "P1-2 钥匙串保存失败阻断保存")
 check(!appModelSrc.contains("警告：SMB 凭据写入钥匙串失败"), "P1-2 不再仅警告后继续保存")
-check(appModelSrc.contains("func cleanStaleSMBState()"), "P1-4 启动时清理 smb-home 残留与孤儿挂载")
+check(appModelSrc.contains("func cleanStaleSMBState()"), "P1-4 启动时清理 smb-home 残留")
+check(appModelSrc.contains("cleanOrphanSMBMountsAsync"), "P0 孤儿挂载清理推迟到 shared 初始化完成后调度")
+check(appModelSrc.contains("DispatchQueue.global(qos: .utility).async { [weak self] in\n            self?.cleanOrphanSMBMountsAsync()\n        }"),
+      "P0/P1 孤儿 umount 在 shared 初始化后由后台队列执行")
+check(appModelSrc.contains("ServerMount.cleanOrphanSMBMounts(\n            configuredSlugs: configured,"),
+      "P0 显式传入配置 slug，避免 AppModel.shared 重入")
+check(appModelSrc.contains("private func uniqueSlug(_ base: String, used: inout Set<String>) -> String {\n        ProtocolLogic.uniqueSlug(base, used: &used)"),
+      "P1 挂载名唯一化与孤儿清理共用 ProtocolLogic 规则")
+check(appModelSrc.contains("O_WRONLY | O_CREAT | O_APPEND"), "P1 应用日志使用 O_APPEND 原子追加，避免并发丢行")
+check(smbMountSrc.contains("O_WRONLY | O_CREAT | O_APPEND"), "P1 挂载日志使用 O_APPEND 原子追加")
 check(appModelSrc.contains("for m in mounts { m.terminateChildren() }\n        BoundedProcess.killAll()"),
       "P1-7 AppModel.terminateChildren 只调一次 killAll")
 check(appModelSrc.contains("p.arguments = [\"obscure\", \"-\"]"), "P1-8 rclone obscure 使用 stdin")

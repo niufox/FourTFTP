@@ -185,6 +185,44 @@ enum ProtocolLogic {
         return "//\(userPart)\(hostPort)/\(encShare)"
     }
 
+    /// 从挂载点绝对路径推导 app 管理的挂载名（~/Mounts 下的最后一段）。
+    /// 与 AppModel.uniqueSlug / ServerMount.mountPoint 使用同一规则，供孤儿挂载清理统一命名。
+    static func smbManagedSlug(fromMountPoint path: String) -> String? {
+        let clean = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !clean.isEmpty else { return nil }
+        let parts = clean.split(separator: "/", omittingEmptySubsequences: true)
+        guard parts.count >= 2, parts[parts.count - 2] == "Mounts" else { return nil }
+        let name = String(parts[parts.count - 1])
+        return name.isEmpty ? nil : name
+    }
+
+    /// 唯一化同名挂载名：已知名称不区分大小写去重，冲突时追加 -2、-3 …。
+    /// 与 AppModel.uniqueSlug 保持一致，避免真实挂载点与清理判定命名分叉。
+    static func uniqueSlug(_ base: String, used: inout Set<String>) -> String {
+        var candidate = base
+        var n = 2
+        while used.contains(candidate.lowercased()) {
+            candidate = "\(base)-\(n)"
+            n += 1
+        }
+        used.insert(candidate.lowercased())
+        return candidate
+    }
+
+    /// 判断 ~/Mounts 下的挂载点是否属于本 app 管理的配置。
+    /// 以真实挂载点名（而非未经唯一化的 slugBase）匹配，防止重复名称/后缀 -2 的挂载被误当孤儿卸载。
+    static func isManagedSMBMount(name: String, configuredSlugs: Set<String>) -> Bool {
+        let lower = name.lowercased()
+        if configuredSlugs.contains(lower) { return true }
+        for base in configuredSlugs {
+            if lower.hasPrefix(base + "-") {
+                let suffix = String(lower.dropFirst(base.count + 1))
+                if !suffix.isEmpty, suffix.allSatisfy({ $0.isASCII && $0.isNumber }) { return true }
+            }
+        }
+        return false
+    }
+
     /// 构造 mount_smbfs 命令参数；不含明文密码、不含代理环境变量。
     /// `-N` 禁止密码提示，`-o nobrowse,soft` 避免 Finder 卡死，并复用系统已建立的会话。
     static func smbfsArguments(mountSource: String, mountPoint: String) -> [String] {
