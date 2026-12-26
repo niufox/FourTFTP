@@ -49,7 +49,14 @@ final class ServerMount: ObservableObject, Identifiable {
     var mountPoint: String { "\(Self.mountsRoot)/\(slug)" }
     /// 本机回环上的 WebDAV 地址，挂载源
     var mountURLString: String { "http://127.0.0.1:\(profile.webdavPort)/" }
-    var remoteSpec: String { "\(remoteName):\(profile.remotePath)" }
+    var remoteSpec: String {
+        ProtocolLogic.remoteSpec(
+            remoteName: remoteName,
+            proto: profile.protocolType,
+            share: profile.smbShare,
+            remotePath: profile.remotePath
+        )
+    }
 
     var menuIcon: String {
         if !profile.enabled { return "externaldrive.badge.minus" }
@@ -266,18 +273,12 @@ final class ServerMount: ObservableObject, Identifiable {
         if let d = rcloneProc, d.isRunning { return }
         let p = Process()
         p.executableURL = rcloneURL
-        p.arguments = [
-            "serve", "webdav", remoteSpec,
-            "--config", confURL.path,
-            "--addr", "127.0.0.1:\(profile.webdavPort)",
-            "--vfs-cache-mode", "writes",
-            "--vfs-cache-max-size", "50G",
-            "--vfs-cache-max-age", "24h",
-            "--dir-cache-time", "15s",
-            "--sftp-concurrency", "8",
-            "--transfers", "8", "--checkers", "8",
-            "--log-level", "INFO"
-        ]
+        p.arguments = ProtocolLogic.daemonArguments(
+            remoteSpec: remoteSpec,
+            proto: profile.protocolType,
+            confPath: confURL.path,
+            webdavPort: profile.webdavPort
+        )
         var env = ProcessInfo.processInfo.environment
         for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
                   "http_proxy", "https_proxy", "all_proxy", "no_proxy"] {
@@ -314,7 +315,7 @@ final class ServerMount: ObservableObject, Identifiable {
         probeTCP("127.0.0.1", UInt16(profile.webdavPort), timeout: 1.5)
     }
 
-    /// 等本地 WebDAV 端口就绪（rclone 首次连 SFTP 需要握手时间）
+    /// 等本地 WebDAV 端口就绪（rclone 首次连接远端需要握手时间）
     private func waitDaemon(timeout: TimeInterval) -> Bool {
         if isDaemonUp() { return true }
         let deadline = Date().addingTimeInterval(timeout)

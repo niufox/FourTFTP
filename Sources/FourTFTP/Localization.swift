@@ -55,6 +55,16 @@ final class L10n {
         "跟随系统": "System",
 
         // 表单
+        "协议": "Protocol",
+        "SFTP": "SFTP (SSH)",
+        "SMB（NAS 共享）": "SMB (NAS share)",
+        "SFTP 用于 SSH 服务器；SMB 用于 NAS / 家庭存储共享（端口 445）。":
+            "SFTP is for SSH servers; SMB is for NAS / home storage shares (port 445).",
+        "共享名": "Share name",
+        "在 NAS 管理 App 中查看，例如 share": "See your NAS management app, e.g. share",
+        "共享名由 NAS 决定，不填会连不上；可在后面填共享内子目录。":
+            "The share name is set by your NAS; leaving it empty will fail to connect. You can add a subfolder below.",
+        "子目录": "Subfolder",
         "名称": "Name",
         "例如 4T 资料盘、办公室服务器": "e.g. 4T Data, Office Server",
         "这个名字会成为访达里的卷名：%@": "This name becomes the volume name in Finder: %@",
@@ -68,6 +78,7 @@ final class L10n {
         "远程目录": "Remote path",
         "例如 /data/ftp（绝对路径）": "e.g. /data/ftp (absolute path)",
         "启用（自动挂载这块盘）": "Enabled (auto-mount this disk)",
+        "共享内子目录，可留空表示共享根目录": "Subfolder inside the share (leave empty for share root)",
         "配置只保存在本机 ~/Library/Application Support/4T FTP/config.json（权限 600），不会上传到任何地方。":
             "Settings are stored only on this Mac at ~/Library/Application Support/4T FTP/config.json (mode 600) and never uploaded anywhere.",
         "测试中…": "Testing…",
@@ -83,6 +94,8 @@ final class L10n {
         "✓ 已保存，正在连接…": "✓ Saved, connecting…",
         "✓ 端口可达": "✓ Port reachable",
         "✗ 连不上，检查地址/端口/网络": "✗ Cannot connect — check host / port / network",
+        "✗ 连不上 SMB：检查 445 端口、NAS 的 SMB 开关与账号密码":
+            "✗ Cannot reach SMB — check port 445, the NAS SMB switch, and account password",
 
         // 菜单
         "打开磁盘": "Open disk",
@@ -139,6 +152,16 @@ final class L10n {
         "跟随系统": "Системный",
 
         // 表单
+        "协议": "Протокол",
+        "SFTP": "SFTP (SSH)",
+        "SMB（NAS 共享）": "SMB (общий ресурс NAS)",
+        "SFTP 用于 SSH 服务器；SMB 用于 NAS / 家庭存储共享（端口 445）。":
+            "SFTP — для SSH-серверов; SMB — для общих ресурсов NAS / домашнего хранилища (порт 445).",
+        "共享名": "Имя ресурса",
+        "在 NAS 管理 App 中查看，例如 share": "См. приложение управления NAS, например share",
+        "共享名由 NAS 决定，不填会连不上；可在后面填共享内子目录。":
+            "Имя ресурса задаётся на NAS; без него подключение не удастся. Подпапку можно указать ниже.",
+        "子目录": "Подпапка",
         "名称": "Имя",
         "例如 4T 资料盘、办公室服务器": "например 4T Данные, Офисный сервер",
         "这个名字会成为访达里的卷名：%@": "Это имя станет именем тома в Finder: %@",
@@ -152,6 +175,7 @@ final class L10n {
         "远程目录": "Удалённый каталог",
         "例如 /data/ftp（绝对路径）": "например /data/ftp (абсолютный путь)",
         "启用（自动挂载这块盘）": "Включено (автомонтирование диска)",
+        "共享内子目录，可留空表示共享根目录": "Подпапка внутри ресурса (пусто — корень ресурса)",
         "配置只保存在本机 ~/Library/Application Support/4T FTP/config.json（权限 600），不会上传到任何地方。":
             "Настройки хранятся только на этом Mac: ~/Library/Application Support/4T FTP/config.json (права 600), никуда не отправляются.",
         "测试中…": "Проверка…",
@@ -167,6 +191,8 @@ final class L10n {
         "✓ 已保存，正在连接…": "✓ Сохранено, подключение…",
         "✓ 端口可达": "✓ Порт доступен",
         "✗ 连不上，检查地址/端口/网络": "✗ Нет связи — проверьте адрес / порт / сеть",
+        "✗ 连不上 SMB：检查 445 端口、NAS 的 SMB 开关与账号密码":
+            "✗ Нет связи по SMB — проверьте порт 445, включённый SMB на NAS и учётные данные",
 
         // 菜单
         "打开磁盘": "Открыть диск",

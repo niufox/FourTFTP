@@ -185,6 +185,26 @@ struct SettingsView: View {
 
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
                 GridRow {
+                    label(L("协议"))
+                    Picker("", selection: $draft.protocolType) {
+                        ForEach(ServerProtocol.allCases) { proto in
+                            Text(L(proto.displayKey)).tag(proto)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 320)
+                    .onChange(of: draft.protocolType) { proto in
+                        applyProtocolDefaults(proto)
+                    }
+                }
+                GridRow {
+                    label("")
+                    Text(L("SFTP 用于 SSH 服务器；SMB 用于 NAS / 家庭存储共享（端口 445）。"))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                GridRow {
                     label(L("名称"))
                     TextField(L("例如 4T 资料盘、办公室服务器"), text: $draft.name)
                         .textFieldStyle(.roundedBorder)
@@ -208,6 +228,20 @@ struct SettingsView: View {
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 100)
                 }
+                if draft.protocolType == .smb {
+                    GridRow {
+                        label(L("共享名"))
+                        TextField(L("在 NAS 管理 App 中查看，例如 share"), text: $draft.smbShare)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 320)
+                    }
+                    GridRow {
+                        label("")
+                        Text(L("共享名由 NAS 决定，不填会连不上；可在后面填共享内子目录。"))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
                 GridRow {
                     label(L("用户名"))
                     TextField(L("登录账号"), text: $draft.username)
@@ -221,8 +255,11 @@ struct SettingsView: View {
                         .frame(width: 320)
                 }
                 GridRow {
-                    label(L("远程目录"))
-                    TextField(L("例如 /data/ftp（绝对路径）"), text: $draft.remotePath)
+                    label(draft.protocolType == .smb ? L("子目录") : L("远程目录"))
+                    TextField(draft.protocolType == .smb
+                              ? L("共享内子目录，可留空表示共享根目录")
+                              : L("例如 /data/ftp（绝对路径）"),
+                              text: $draft.remotePath)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 320)
                 }
@@ -267,6 +304,12 @@ struct SettingsView: View {
         .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 
+    private var protocolUnreachableHint: String {
+        draft.protocolType == .smb
+            ? L("✗ 连不上 SMB：检查 445 端口、NAS 的 SMB 开关与账号密码")
+            : L("✗ 连不上，检查地址/端口/网络")
+    }
+
     private func label(_ s: String) -> some View {
         Text(s)
             .frame(width: 64, alignment: .trailing)
@@ -298,9 +341,16 @@ struct SettingsView: View {
 
     private func newDraft() {
         var p = ServerProfile()
-        p.port = 22
+        p.protocolType = .sftp
+        p.port = ProtocolLogic.defaultPort(for: .sftp)
         draft = p
         editingExisting = false
+        testResult = ""
+    }
+
+    /// 切换协议时把端口切到该协议的默认值，方便直接填写
+    private func applyProtocolDefaults(_ proto: ServerProtocol) {
+        draft.port = ProtocolLogic.defaultPort(for: proto)
         testResult = ""
     }
 
@@ -355,7 +405,7 @@ struct SettingsView: View {
             let ok = Self.probe(h, p)
             DispatchQueue.main.async {
                 testing = false
-                testResult = ok ? L("✓ 端口可达") : L("✗ 连不上，检查地址/端口/网络")
+                testResult = ok ? L("✓ 端口可达") : protocolUnreachableHint
             }
         }
     }

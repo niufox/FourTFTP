@@ -9,17 +9,44 @@ struct ServerProfile: Codable, Identifiable, Equatable {
     var port: Int = 22
     var username: String = ""
     var password: String = ""
+    /// 后端协议；缺省 sftp，保证旧 config.json 零迁移兼容
+    var protocolType: ServerProtocol = .sftp
+    /// SMB 共享名（不含前导斜杠）；SFTP 下忽略
+    var smbShare: String = ""
+    /// 远程目录：SFTP 为绝对路径；SMB 为共享内子目录（可留空表示共享根目录）
     var remotePath: String = ""
     /// 本地 WebDAV 端口（每台一个，自动分配）
     var webdavPort: Int = 18099
     /// 是否启用自动挂载
     var enabled: Bool = true
 
+    init() {}
+
+    /// 兼容旧配置：缺 protocolType 时默认 sftp，其余字段照常解码
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        host = try c.decodeIfPresent(String.self, forKey: .host) ?? ""
+        port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 22
+        username = try c.decodeIfPresent(String.self, forKey: .username) ?? ""
+        password = try c.decodeIfPresent(String.self, forKey: .password) ?? ""
+        protocolType = try c.decodeIfPresent(ServerProtocol.self, forKey: .protocolType) ?? .sftp
+        smbShare = try c.decodeIfPresent(String.self, forKey: .smbShare) ?? ""
+        remotePath = try c.decodeIfPresent(String.self, forKey: .remotePath) ?? ""
+        webdavPort = try c.decodeIfPresent(Int.self, forKey: .webdavPort) ?? 18099
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+    }
+
     var isValid: Bool {
-        !host.trimmingCharacters(in: .whitespaces).isEmpty
-            && port > 0 && port < 65536
-            && !username.trimmingCharacters(in: .whitespaces).isEmpty
-            && !remotePath.trimmingCharacters(in: .whitespaces).isEmpty
+        ProtocolLogic.isValid(
+            proto: protocolType,
+            host: host,
+            port: port,
+            username: username,
+            share: smbShare,
+            remotePath: remotePath
+        )
     }
 
     var displayName: String {
@@ -66,8 +93,8 @@ struct AppStore: Codable {
         var remotePath: String?
     }
 
-    static func load() -> AppStore {
-        guard let data = try? Data(contentsOf: fileURL) else { return AppStore() }
+    /// 纯解码入口，供配置迁移测试直接调用（不触碰磁盘）
+    static func decode(from data: Data) -> AppStore? {
         if let store = try? JSONDecoder().decode(AppStore.self, from: data) {
             return store
         }
@@ -82,10 +109,18 @@ struct AppStore: Codable {
             p.remotePath = legacy.remotePath ?? ""
             var store = AppStore()
             store.servers = [p]
-            try? store.save()
             return store
         }
-        return AppStore()
+        return nil
+    }
+
+    static func load() -> AppStore {
+        guard let data = try? Data(contentsOf: fileURL) else { return AppStore() }
+        let isNewFormat = (try? JSONDecoder().decode(AppStore.self, from: data)) != nil
+        guard let store = decode(from: data) else { return AppStore() }
+        // 仅当确实发生旧格式迁移时才回写文件
+        if !isNewFormat { try? store.save() }
+        return store
     }
 
     func save() throws {

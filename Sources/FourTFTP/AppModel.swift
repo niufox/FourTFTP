@@ -128,18 +128,14 @@ final class AppModel: ObservableObject {
         var body = ""
         for p in store.servers where p.isValid {
             guard let obscured = obscure(rclone, p.password) else { continue }
-            body += """
-            [\(Self.remoteName(for: p.id))]
-            type = sftp
-            host = \(p.host)
-            user = \(p.username)
-            port = \(p.port)
-            pass = \(obscured)
-            shell_type = unix
-            md5sum_command = md5sum
-            sha1sum_command = sha1sum
-
-            """
+            body += ProtocolLogic.rcloneConfSection(
+                remoteName: Self.remoteName(for: p.id),
+                proto: p.protocolType,
+                host: p.host,
+                port: p.port,
+                username: p.username,
+                obscuredPassword: obscured
+            )
         }
         do {
             try body.write(to: AppStore.rcloneConfURL, atomically: true, encoding: .utf8)
