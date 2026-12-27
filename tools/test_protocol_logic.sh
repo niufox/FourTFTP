@@ -15,6 +15,9 @@ swiftc \
     Sources/FourTFTP/SMBKeychain.swift \
     Sources/FourTFTP/BoundedProcess.swift \
     Sources/FourTFTP/SMBShareDiscovery.swift \
+    Sources/FourTFTP/AppModel.swift \
+    Sources/FourTFTP/ServerMount.swift \
+    Sources/FourTFTP/SettingsView.swift \
     tools/main.swift \
     -o "$BIN"
 

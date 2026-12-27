@@ -116,6 +116,8 @@ enum SMBHomeFiles {
 /// SMB 凭据只存 macOS 钥匙串，不进 config.json / rclone.conf / 进程 argv / 应用日志。
 /// SFTP 凭据流程完全不动（仍使用 config.json + rclone obscure + rclone.conf）。
 enum SMBKeychain {
+    /// 供自动化测试注入写入失败钩子；生产环境为 nil。
+    static var saveOverride: ((String, String) -> Bool)?
     private static let servicePrefix = "com.niufox.fourtftp.smb."
 
     private static func query(service: String, account: String) -> [String: Any] {
@@ -127,6 +129,7 @@ enum SMBKeychain {
     }
 
     static func save(password: String, for remoteName: String) -> Bool {
+        if let saveOverride = saveOverride { return saveOverride(password, remoteName) }
         guard let data = password.data(using: .utf8) else { return false }
         let service = ProtocolLogic.keychainService(for: remoteName)
         let account = ProtocolLogic.keychainAccount(for: remoteName)

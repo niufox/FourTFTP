@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import Security
 
 // 纯 Foundation 测试：swiftc Sources/FourTFTP/ProtocolLogic.swift Sources/FourTFTP/AppConfig.swift
 //                      Sources/FourTFTP/Localization.swift Sources/FourTFTP/SMBKeychain.swift
@@ -566,8 +567,16 @@ check(boundedSrc.contains("pipe.fileHandleForWriting.close()"), "P1-7 显式关�
 check(boundedSrc.contains("register(p)"), "P1-7 waitForExit 的进程也在 killAll 覆盖范围内")
 
 let appModelSrc = (try? String(contentsOfFile: "Sources/FourTFTP/AppModel.swift", encoding: .utf8)) ?? ""
-check(appModelSrc.contains("guard SMBKeychain.save(password: p.password, for: remoteName) else"),
-      "P1-2 钥匙串保存失败阻断保存")
+check(appModelSrc.contains("if !SMBKeychain.save(password: p.password, for: remoteName) {"),
+      "P1-2 有密码时调用钥匙串保存")
+check(appModelSrc.contains("enum SMBCredentialStatus: String"),
+      "T3d 用凭据状态区分已保存/未设置/失败")
+check(appModelSrc.contains("if p.password.isEmpty {") &&
+      appModelSrc.contains("credentialStatus = .notProvided"),
+      "T3d 无密码时仅保存配置、不写钥匙串")
+check(appModelSrc.contains("credentialStatus = .failed") &&
+      appModelSrc.contains("appendLog(\"SMB 凭据写入钥匙串失败：仅保存配置，凭据未写入\")"),
+      "T3d 钥匙串失败降级仅保存配置并如实记录")
 check(!appModelSrc.contains("警告：SMB 凭据写入钥匙串失败"), "P1-2 不再仅警告后继续保存")
 check(appModelSrc.contains("func cleanStaleSMBState()"), "P1-4 启动时清理 smb-home 残留")
 check(appModelSrc.contains("cleanOrphanSMBMountsAsync"), "P0 孤儿挂载清理推迟到 shared 初始化完成后调度")
@@ -589,9 +598,13 @@ check(!appModelSrc.contains("SMBKeychain.delete(for: Self.remoteName(for: id))")
 
 let settingsSrc = (try? String(contentsOfFile: "Sources/FourTFTP/SettingsView.swift", encoding: .utf8)) ?? ""
 check(settingsSrc.contains("let ok = editingExisting ? model.updateServer(p) : model.addServer(p)"),
-      "P1-2 save 感知保存失败")
+      "P1-2 save 感知保存结果")
 check(settingsSrc.contains("✗ 保存 SMB 凭据到钥匙串失败"), "P1-2 显示三语钥匙串失败提示")
-check(settingsSrc.contains("return\n        }\n        if !editingExisting"), "P1-2 失败时保留表单密码且不写配置")
+check(settingsSrc.contains("if ok != .failed { draft.password = \"\" }"),
+      "T3d 钥匙串失败时保留表单密码，成功时清空内存明文")
+check(settingsSrc.contains("case .notProvided:"), "T3d 无密码保存分支")
+check(settingsSrc.contains("case .failed:"), "T3d 凭据失败降级仅保存配置分支")
+check(settingsSrc.contains("已保存配置，未设置密码"), "T3d 明确提示仅保存配置、未设置密码")
 
 
 // T3 P1: BoundedProcess.register 重复调用进程表一致性
@@ -714,12 +727,156 @@ check(settingsSrcForDiscovery.contains("TextField(L(\"在 NAS 管理 App 中查�
       "设置界面保留手填覆盖")
 check(settingsSrcForDiscovery.contains("Button(discoveringShares ? L(\"发现中…\") : L(\"发现共享\"))"),
       "设置界面提供「发现共享」按钮")
-check(settingsSrcForDiscovery.contains("if ProtocolLogic.validateSMBShare(current) == .empty"),
-      "连接测试在主线程读取最新共享名，未填时触发自动发现")
+check(settingsSrcForDiscovery.contains("let result = SMBShareDiscovery.discover(host: h, port: p)"),
+      "T3d 测试连接复用 T3c 自动发现，不重复实现")
+check(settingsSrcForDiscovery.contains("Self.probe(h, p)"),
+      "T3d 测试连接第一层检查 TCP 端口")
+check(settingsSrcForDiscovery.contains("✓ 端口与共享可达；未提供密码，跳过认证"),
+      "T3d 无密码测试分层明确跳过认证且视为可达")
+check(settingsSrcForDiscovery.contains("probeSMBAuth("),
+      "T3d 有密码测试继续尝试认证挂载")
+check(settingsSrcForDiscovery.contains("✓ 端口与共享可达；认证失败，已仅按匿名/guest 探测"),
+      "T3d 认证失败与端口/共享可达明确区分")
+check(settingsSrcForDiscovery.contains("密码可留空：仅保存配置"),
+      "T3d 表单提示密码可留空")
 check(settingsSrcForDiscovery.contains("if p.protocolType == .smb && ProtocolLogic.validateSMBShare(p.smbShare) == .empty"),
       "保存时未填共享名自动发现并选第一个可用 Disk 共享")
-check(!settingsSrcForDiscovery.contains("password") || !settingsSrcForDiscovery.contains("smbutilViewArguments"),
+check(!settingsSrcForDiscovery.contains("smbutilViewArguments"),
       "设置界面不把密码传给 smbutil 发现路径")
+
+let mountSrc = (try? String(contentsOfFile: "Sources/FourTFTP/ServerMount.swift", encoding: .utf8)) ?? ""
+check(mountSrc.contains("let password = SMBKeychain.read(for: remoteName) ?? \"\""),
+      "T3d 无密码挂载不因钥匙串缺凭据而阻断")
+check(mountSrc.contains("let mountUser = hasPassword ? profile.username : \"guest\""),
+      "T3d 无密码时以 guest 用户名构造 smbfs 挂载源")
+check(mountSrc.contains("if hasPassword {\n            guard writeSMBRcfileWithPassword(password) else"),
+      "T3d 有密码才写含密码 nsmb.conf")
+check(mountSrc.contains("} else {\n            guard writeSMBRcfile() else"),
+      "T3d 无密码使用不含 password 行的 nsmb.conf")
+check(!mountSrc.contains("mount_smbfs 挂载跳过：钥匙串中没有该服务器凭据"),
+      "T3d 不再把缺凭据当挂载跳过错误")
+
+// MARK: - 13. T3d 无密码保存 / 分层测试 / 钥匙串降级 / 三语文案
+
+// 三语新增文案完整性：用 Localization.swift 真实 en/ru 字典解析并验证非中文回退
+let locSourceT3d = (try? String(contentsOfFile: "Sources/FourTFTP/Localization.swift", encoding: .utf8)) ?? ""
+func locSectionT3d(_ marker: String) -> String {
+    guard let start = locSourceT3d.range(of: marker) else { return "" }
+    let rest = locSourceT3d[start.upperBound...]
+    if let end = rest.range(of: "\n    ]") { return String(rest[..<end.lowerBound]) }
+    return String(rest)
+}
+let enSectionT3d = locSectionT3d("private static let en: [String: String] = [")
+let ruSectionT3d = locSectionT3d("private static let ru: [String: String] = [")
+let t3dTrilingualKeys = [
+    "已保存配置，未设置密码",
+    "已保存配置，凭据未保存（钥匙串不可用）",
+    "配置已保存，但 SMB 凭据未写入钥匙串：请检查钥匙串是否已解锁，密码仍保留在表单中",
+    "密码可留空：仅保存配置，不写入钥匙串；测试时按匿名/guest 探测",
+    "✓ 端口与共享可达；未提供密码，跳过认证",
+    "✓ 端口与共享可达，正在测试认证挂载",
+    "✓ 端口与共享可达；认证挂载成功",
+    "✓ 端口与共享可达；认证失败，已仅按匿名/guest 探测"
+]
+for key in t3dTrilingualKeys {
+    check(enSectionT3d.contains("\"\(key)\"") && ruSectionT3d.contains("\"\(key)\""),
+          "T3d 三语覆盖: \(key)")
+}
+check(enSectionT3d.contains("Configuration saved, no password set"), "EN 无密码保存文案非中文回退")
+check(ruSectionT3d.contains("Настройки сохранены, пароль не задан"), "RU 无密码保存文案非中文回退")
+check(enSectionT3d.contains("no password provided, authentication skipped"),
+      "EN 无密码分层测试文案非中文回退")
+check(ruSectionT3d.contains("пароль не указан, проверка подлинности пропущена"),
+      "RU 无密码分层测试文案非中文回退")
+check(enSectionT3d.contains("Configuration saved, credentials not saved (Keychain unavailable)"),
+      "EN 凭据未保存提示非中文回退")
+check(ruSectionT3d.contains("Настройки сохранены, учётные данные не сохранены"),
+      "RU 凭据未保存提示非中文回退")
+
+// 分层测试判定逻辑（纯函数，与 SettingsView 的三层顺序一致）
+enum T3DTestLayer {
+    case portUnreachable
+    case shareDiscoveryFailed
+    case portAndShareNoPassword
+    case authMountSucceeded
+    case authMountFailed
+}
+func t3dLayeredResult(portReachable: Bool, shares: [String], hasPassword: Bool, authOK: Bool) -> T3DTestLayer {
+    guard portReachable else { return .portUnreachable }
+    guard !shares.isEmpty else { return .shareDiscoveryFailed }
+    guard hasPassword else { return .portAndShareNoPassword }
+    return authOK ? .authMountSucceeded : .authMountFailed
+}
+checkEqual(t3dLayeredResult(portReachable: false, shares: ["NIU"], hasPassword: false, authOK: false),
+           .portUnreachable, "T3d 第一层失败：端口不可达")
+checkEqual(t3dLayeredResult(portReachable: true, shares: [], hasPassword: false, authOK: false),
+           .shareDiscoveryFailed, "T3d 第二层失败：共享不可达")
+checkEqual(t3dLayeredResult(portReachable: true, shares: ["DD", "NIU"], hasPassword: false, authOK: false),
+           .portAndShareNoPassword, "T3d 无密码：端口与共享可达，跳过认证，不是失败")
+checkEqual(t3dLayeredResult(portReachable: true, shares: ["DD", "NIU"], hasPassword: true, authOK: true),
+           .authMountSucceeded, "T3d 有密码且认证通过")
+checkEqual(t3dLayeredResult(portReachable: true, shares: ["DD", "NIU"], hasPassword: true, authOK: false),
+           .authMountFailed, "T3d 有密码但认证失败仍保留端口/共享可达结果")
+
+// 无密码 SMB 配置可保存：isValid 不要求密码，config.json 编码不带明文
+let noPasswordProfile = ServerProfile()
+checkEqual(noPasswordProfile.password, "", "T3d 新建表单默认无密码")
+var t3dSMB = ServerProfile()
+t3dSMB.protocolType = .smb
+t3dSMB.host = "192.168.10.100"
+t3dSMB.port = 445
+t3dSMB.username = "guest"
+t3dSMB.smbShare = "NIU"
+check(t3dSMB.isValid, "T3d 无密码 SMB 配置依然有效可保存")
+let t3dConfigJSON = String(data: try! JSONEncoder().encode(AppStore(servers: [t3dSMB])), encoding: .utf8) ?? ""
+check(t3dConfigJSON.contains("\"smbShare\":\"NIU\"") && t3dConfigJSON.contains("\"password\":\"\""),
+      "T3d 无密码配置写入 config.json 不含明文密码")
+
+// 钥匙串失败降级：通过 SMBKeychain.saveOverride 注入真实钥匙串写入失败，
+// 验证 persistServer 仍落盘配置、不写损坏凭据、不覆盖已有凭据、返回 .failed。
+// 不修改系统默认钥匙串或搜索列表，不弹出系统钥匙串密码框，测试结束在 defer 中恢复钩子。
+func _runOnMainQueue<T>(_ body: @escaping () -> T) -> T {
+    if Thread.isMainThread { return body() }
+    var result: T!
+    let sem = DispatchSemaphore(value: 0)
+    DispatchQueue.main.async {
+        result = body()
+        sem.signal()
+    }
+    sem.wait()
+    return result
+}
+let t3dOrigSaveOverride = SMBKeychain.saveOverride
+defer { SMBKeychain.saveOverride = t3dOrigSaveOverride }
+var t3dSaveAttempts: [(String, String)] = []
+SMBKeychain.saveOverride = { password, remoteName in
+    t3dSaveAttempts.append((password, remoteName))
+    return false
+}
+_ = _runOnMainQueue {
+    let model = AppModel.shared
+    let before = model.store.servers.count
+    var p = t3dSMB
+    p.password = "NEVER_WRITE_THIS"
+    let status = model.persistServer(p, isNew: true)
+    checkEqual(status, .failed, "T3d 钥匙串不可写时返回 .failed 而非阻断配置")
+    check(model.store.servers.contains(where: { $0.id == p.id && $0.password.isEmpty }),
+          "T3d 钥匙串失败仍仅保存配置且不写损坏凭据")
+    checkEqual(model.store.servers.count, before + 1, "T3d 配置条目已落盘")
+    check(t3dSaveAttempts.count == 1 && t3dSaveAttempts[0].1 == AppModel.remoteName(for: p.id),
+          "T3d 有密码时调用 SMBKeychain.save 并命中该服务器凭据项")
+    // 无密码保存不调用钥匙串写入
+    t3dSaveAttempts.removeAll()
+    var noPassword = t3dSMB
+    noPassword.id = UUID()
+    let statusNoPassword = model.persistServer(noPassword, isNew: true)
+    checkEqual(statusNoPassword, .notProvided, "T3d 无密码保存返回 .notProvided")
+    check(t3dSaveAttempts.isEmpty, "T3d 无密码保存不写钥匙串")
+    check(model.store.servers.contains(where: { $0.id == noPassword.id }),
+          "T3d 无密码配置已落盘")
+    model.removeServer(id: p.id)
+    model.removeServer(id: noPassword.id)
+}
 
 print("")
 print("RESULT: \(passed) PASS, \(failed) FAIL")

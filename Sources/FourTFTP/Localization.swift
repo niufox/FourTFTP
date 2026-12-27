@@ -93,6 +93,7 @@ final class L10n {
         "登录账号": "Login name",
         "密码": "Password",
         "登录密码": "Login password",
+        "密码可留空：仅保存配置，不写入钥匙串；测试时按匿名/guest 探测": "Password is optional: leave empty to save configuration only without writing to Keychain; connection test uses anonymous/guest probing",
         "远程目录": "Remote path",
         "例如 /data/ftp（绝对路径）": "e.g. /data/ftp (absolute path)",
         "启用（自动挂载这块盘）": "Enabled (auto-mount this disk)",
@@ -110,7 +111,13 @@ final class L10n {
         "（留空则用服务器地址，建议自己起个名字）": "(leave empty to use the host address; a custom name is recommended)",
         "「%@」，挂载在 ~/Mounts 并出现在桌面": "\u{201C}%@\u{201D} — mounted at ~/Mounts and shown on the Desktop",
         "✓ 已保存，正在连接…": "✓ Saved, connecting…",
+        "已保存配置，未设置密码": "Configuration saved, no password set",
+        "已保存配置，凭据未保存（钥匙串不可用）": "Configuration saved, credentials not saved (Keychain unavailable)",
         "✓ 端口可达": "✓ Port reachable",
+        "✓ 端口与共享可达；未提供密码，跳过认证": "✓ Port and share reachable; no password provided, authentication skipped",
+        "✓ 端口与共享可达，正在测试认证挂载": "✓ Port and share reachable, testing authenticated mount",
+        "✓ 端口与共享可达；认证挂载成功": "✓ Port and share reachable; authenticated mount succeeded",
+        "✓ 端口与共享可达；认证失败，已仅按匿名/guest 探测": "✓ Port and share reachable; authentication failed, probed as anonymous/guest only",
         "✗ 连不上，检查地址/端口/网络": "✗ Cannot connect — check host / port / network",
         "✗ 连不上 SMB：检查 %d 端口、NAS 的 SMB 开关与账号密码":
             "✗ Cannot reach SMB — check port %d, the NAS SMB switch, and account password",
@@ -191,6 +198,8 @@ final class L10n {
             "SMB credentials saved to Keychain",
         "✗ 保存 SMB 凭据到钥匙串失败：请检查钥匙串是否已解锁后重试":
             "✗ Could not save SMB credentials to Keychain — unlock Keychain and try again",
+        "配置已保存，但 SMB 凭据未写入钥匙串：请检查钥匙串是否已解锁，密码仍保留在表单中":
+            "Configuration saved, but SMB credentials were not written to Keychain — unlock Keychain and try again; the password remains in the form",
         "读取 SMB 凭据失败，请重新输入密码并保存":
             "Could not read SMB credentials — re-enter the password and save",
         "SFTP 服务未就绪：检查网络与服务器 SSH 端口":
@@ -250,6 +259,7 @@ final class L10n {
         "登录账号": "Логин",
         "密码": "Пароль",
         "登录密码": "Пароль",
+        "密码可留空：仅保存配置，不写入钥匙串；测试时按匿名/guest 探测": "Пароль можно оставить пустым: сохранятся только настройки без записи в связку ключей; проверка выполнится анонимно/guest",
         "远程目录": "Удалённый каталог",
         "例如 /data/ftp（绝对路径）": "например /data/ftp (абсолютный путь)",
         "启用（自动挂载这块盘）": "Включено (автомонтирование диска)",
@@ -267,7 +277,13 @@ final class L10n {
         "（留空则用服务器地址，建议自己起个名字）": "(пусто — будет адрес сервера; лучше задать своё имя)",
         "「%@」，挂载在 ~/Mounts 并出现在桌面": "«%@» — монтируется в ~/Mounts и появляется на Рабочем столе",
         "✓ 已保存，正在连接…": "✓ Сохранено, подключение…",
+        "已保存配置，未设置密码": "Настройки сохранены, пароль не задан",
+        "已保存配置，凭据未保存（钥匙串不可用）": "Настройки сохранены, учётные данные не сохранены (связка ключей недоступна)",
         "✓ 端口可达": "✓ Порт доступен",
+        "✓ 端口与共享可达；未提供密码，跳过认证": "✓ Порт и ресурс доступны; пароль не указан, проверка подлинности пропущена",
+        "✓ 端口与共享可达，正在测试认证挂载": "✓ Порт и ресурс доступны, проверка монтирования с учётными данными",
+        "✓ 端口与共享可达；认证挂载成功": "✓ Порт и ресурс доступны; монтирование с учётными данными выполнено",
+        "✓ 端口与共享可达；认证失败，已仅按匿名/guest 探测": "✓ Порт и ресурс доступны; ошибка проверки подлинности, выполнен только анонимный/guest-просмотр",
         "✗ 连不上，检查地址/端口/网络": "✗ Нет связи — проверьте адрес / порт / сеть",
         "✗ 连不上 SMB：检查 %d 端口、NAS 的 SMB 开关与账号密码":
             "✗ Нет связи по SMB — проверьте порт %d, включённый SMB на NAS и учётные данные",
@@ -348,6 +364,8 @@ final class L10n {
             "Учётные данные SMB сохранены в связке ключей",
         "✗ 保存 SMB 凭据到钥匙串失败：请检查钥匙串是否已解锁后重试":
             "✗ Не удалось сохранить учётные данные SMB в связку ключей — разблокируйте связку ключей и повторите",
+        "配置已保存，但 SMB 凭据未写入钥匙串：请检查钥匙串是否已解锁，密码仍保留在表单中":
+            "Настройки сохранены, но учётные данные SMB не записаны в связку ключей — разблокируйте связку ключей и повторите; пароль остался в форме",
         "读取 SMB 凭据失败，请重新输入密码并保存":
             "Не удалось прочитать учётные данные SMB — введите пароль заново и сохраните",
         "SFTP 服务未就绪：检查网络与服务器 SSH 端口":

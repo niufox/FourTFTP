@@ -150,15 +150,29 @@ final class AppModel: ObservableObject {
 
     /// 保存一台服务器的凭据：SFTP 写 config.json + obscure rclone.conf（原样）；
     /// SMB 把密码存入 macOS 钥匙串并把 config.json 中该条目的 password 清空。
-    /// 返回 false 表示钥匙串写入失败，调用方必须阻断保存并保留表单密码。
+    /// 无密码时仅保存配置（不写钥匙串，不覆盖已有凭据）；钥匙串写入失败时只落盘配置、
+    /// 不写损坏凭据，并通过 credentialStatus 告知调用方。返回 true 表示配置已保存。
+    enum SMBCredentialStatus: String {
+        case saved
+        case notProvided
+        case failed
+    }
+
     @discardableResult
-    func persistServer(_ profile: ServerProfile, isNew: Bool) -> Bool {
+    func persistServer(_ profile: ServerProfile, isNew: Bool) -> SMBCredentialStatus {
         var p = profile
         let remoteName = Self.remoteName(for: p.id)
+        var credentialStatus: SMBCredentialStatus = .saved
         if p.protocolType == .smb {
-            guard SMBKeychain.save(password: p.password, for: remoteName) else {
-                appendLog("SMB 凭据写入钥匙串失败：已阻断保存")
-                return false
+            if p.password.isEmpty {
+                // 无密码：仅保存配置，不写钥匙串、不覆盖原有凭据
+                credentialStatus = .notProvided
+            } else {
+                if !SMBKeychain.save(password: p.password, for: remoteName) {
+                    // 钥匙串失败：不清空表单密码、不写损坏凭据，但允许仅保存配置
+                    appendLog("SMB 凭据写入钥匙串失败：仅保存配置，凭据未写入")
+                    credentialStatus = .failed
+                }
             }
             p.password = ""
         }
@@ -169,7 +183,7 @@ final class AppModel: ObservableObject {
         }
         try? store.save()
         writeRcloneConf()
-        return true
+        return credentialStatus
     }
 
     /// rclone obscure -：明文密码经 stdin 传入，不出现在 argv / ps 输出中。
@@ -197,11 +211,11 @@ final class AppModel: ObservableObject {
 
     // MARK: - 增删改
 
-    func addServer(_ profile: ServerProfile) -> Bool {
+    func addServer(_ profile: ServerProfile) -> SMBCredentialStatus {
         var p = profile
         p.webdavPort = nextFreePort()
-        guard persistServer(p, isNew: true) else { return false }
-        guard let rclone = rcloneURL else { return false }
+        let status = persistServer(p, isNew: true)
+        guard let rclone = rcloneURL else { return status }
 
         var used = Set<String>()
         for m in mounts { used.insert(m.slug.lowercased()) }
@@ -215,24 +229,24 @@ final class AppModel: ObservableObject {
                             logURL: logURL)
         mounts.append(m)
         m.start()
-        appendLog("添加服务器 \(p.displayName) slug=\(slug) port=\(p.webdavPort) proto=\(p.protocolType.rawValue)")
-        return true
+        appendLog("添加服务器 \(p.displayName) slug=\(slug) port=\(p.webdavPort) proto=\(p.protocolType.rawValue) credential=\(status.rawValue)")
+        return status
     }
 
-    func updateServer(_ profile: ServerProfile) -> Bool {
-        guard let idx = store.servers.firstIndex(where: { $0.id == profile.id }) else { return false }
+    func updateServer(_ profile: ServerProfile) -> SMBCredentialStatus {
+        guard let idx = store.servers.firstIndex(where: { $0.id == profile.id }) else { return .failed }
         var p = profile
         p.webdavPort = store.servers[idx].webdavPort
-        guard persistServer(p, isNew: false) else { return false }
+        let status = persistServer(p, isNew: false)
 
-        guard let m = mounts.first(where: { $0.id == profile.id }) else { return true }
+        guard let m = mounts.first(where: { $0.id == profile.id }) else { return status }
 
         var used = Set<String>()
         for other in mounts where other.id != profile.id { used.insert(other.slug.lowercased()) }
         let slug = uniqueSlug(p.slugBase, used: &used)
         m.apply(profile: p, slug: slug)
-        appendLog("更新服务器 \(p.displayName) slug=\(slug) proto=\(p.protocolType.rawValue)")
-        return true
+        appendLog("更新服务器 \(p.displayName) slug=\(slug) proto=\(p.protocolType.rawValue) credential=\(status.rawValue)")
+        return status
     }
 
     func removeServer(id: UUID) {

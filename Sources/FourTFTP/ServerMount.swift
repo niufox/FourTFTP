@@ -566,27 +566,37 @@ final class ServerMount: ObservableObject, Identifiable {
         return isSMB ? doSMBMount() : doWebDAVMount()
     }
 
-    /// 原生 smbfs 挂载：密码只从钥匙串读入，0600 原子写隔离 HOME 的 nsmb.conf，
+    /// 原生 smbfs 挂载：密码只从钥匙串读入，0600 原子写隔离 HOME 的 nsmb.conf；
+    /// 无密码配置走 guest/匿名挂载（nsmb.conf 不含 password 行），不会因缺凭据被阻断。
     /// mount_smbfs 认证完成/进程退出后立即原子覆写为无密码模板，并有超时与退出兜底；
     /// 子进程 argv 与环境变量中没有任何密码，不使用未证实有效的 NSMB_CONF。
     private func doSMBMount() -> Bool {
-        guard let password = SMBKeychain.read(for: remoteName), !password.isEmpty else {
-            appendLog("SMB 挂载跳过：钥匙串中没有该服务器凭据")
-            publish { self.message = L("读取 SMB 凭据失败，请重新输入密码并保存") }
-            return false
+        let password = SMBKeychain.read(for: remoteName) ?? ""
+        if password.isEmpty {
+            appendLog("SMB 挂载：无已保存凭据，尝试 guest/匿名挂载")
         }
-        guard writeSMBRcfileWithPassword(password) else {
-            appendLog("SMB 凭据写入隔离 nsmb.conf 失败（权限校验未通过）")
-            publish { self.message = L("读取 SMB 凭据失败，请重新输入密码并保存") }
-            return false
+        let hasPassword = !password.isEmpty
+        if hasPassword {
+            guard writeSMBRcfileWithPassword(password) else {
+                appendLog("SMB 凭据写入隔离 nsmb.conf 失败（权限校验未通过）")
+                publish { self.message = L("读取 SMB 凭据失败，请重新输入密码并保存") }
+                return false
+            }
+        } else {
+            guard writeSMBRcfile() else {
+                appendLog("SMB 无密码挂载：隔离 nsmb.conf 未就绪")
+                return false
+            }
         }
         // 无论成功、失败或超时，退出时必定覆写为无密码模板
         defer { scrubSMBPassword() }
 
+        // 无密码时用 guest 作为 SMB 用户名；有密码时沿用配置中的用户名
+        let mountUser = hasPassword ? profile.username : "guest"
         let source = ProtocolLogic.smbfsMountSource(
             host: profile.host,
             port: profile.port,
-            username: profile.username,
+            username: mountUser,
             share: profile.smbShare,
             remotePath: profile.remotePath
         )
