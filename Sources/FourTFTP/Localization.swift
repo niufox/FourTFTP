@@ -175,6 +175,8 @@ final class L10n {
             "SMB mount failed — check the share name, credentials, and SMB settings on your NAS",
         "SMB 挂载超时，已终止以避免 Finder 卡死":
             "SMB mount timed out and was stopped to keep Finder responsive",
+        "SMB 卸载超时：已转后台重试，请检查 NAS 网络与响应":
+            "SMB unmount timed out — retrying in the background; check the NAS network and responsiveness",
         "SMB 认证失败：检查用户名与密码（可重新编辑保存凭据）":
             "SMB authentication failed — check username and password (edit and save to update credentials)",
         "SMB 共享名或子目录不存在：检查 NAS 共享列表":
@@ -344,6 +346,8 @@ final class L10n {
             "Не удалось смонтировать SMB — проверьте имя ресурса, учётные данные и настройки SMB на NAS",
         "SMB 挂载超时，已终止以避免 Finder 卡死":
             "Монтирование SMB превысило время ожидания и остановлено, чтобы Finder не зависал",
+        "SMB 卸载超时：已转后台重试，请检查 NAS 网络与响应":
+            "Размонтирование SMB превысило время ожидания — повтор выполняется в фоне; проверьте сеть и отзывчивость NAS",
         "SMB 认证失败：检查用户名与密码（可重新编辑保存凭据）":
             "Ошибка проверки подлинности SMB — проверьте имя пользователя и пароль (сохраните настройки заново)",
         "SMB 共享名或子目录不存在：检查 NAS 共享列表":

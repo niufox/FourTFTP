@@ -539,8 +539,8 @@ check(!ProtocolLogic.isManagedSMBMount(name: "NAS2", configuredSlugs: configured
 let smbMountSrc = (try? String(contentsOfFile: "Sources/FourTFTP/ServerMount.swift", encoding: .utf8)) ?? ""
 check(smbMountSrc.contains("if isVolumeMounted() {\n            if isSMB && !isMountReadable()"),
       "P1-5 doMount 早退分支同样要求 isMountReadable()")
-check(smbMountSrc.contains("let timeout: TimeInterval = 2.0"),
-      "P1-5 isMountReadable 有界超时避免目录枚举卡死")
+check(smbMountSrc.contains("let timeout: TimeInterval = 5.0"),
+      "P1-5 isMountReadable 有界超时避免目录枚举卡死（单次 5s + 宽限期轮询）")
 check(smbMountSrc.contains("sem.wait(timeout: .now() + timeout) == .success && readable"),
       "P1-5 超时时判定不可读，不误报就绪")
 check(smbMountSrc.contains("readable = items != nil || fm.isReadableFile(atPath: self.mountPoint)"),
@@ -1462,8 +1462,9 @@ for t in 0..<t4dThreadCount {
 t4dGroup.wait()
 var t4dWorkersOK = t4dSpawnOK && t4dProcs.count == t4dWorkerCount
 for p in t4dProcs {
-    if !BoundedProcess.waitForExit(p, timeout: 15) { t4dWorkersOK = false }
-    if p.terminationStatus != 0 { t4dWorkersOK = false }
+    let exited = BoundedProcess.waitForExit(p, timeout: 15)
+    if !exited { t4dWorkersOK = false }
+    if exited && p.terminationStatus != 0 { t4dWorkersOK = false }
 }
 check(t4dWorkersOK, "T4d 并发日志工作进程全部成功退出")
 let t4dLogContent = (try? String(contentsOf: t4dLogURL, encoding: .utf8)) ?? ""
@@ -1490,6 +1491,290 @@ for line in t4dLines {
 }
 check(t4dLinesWellFormed, "T4d 并发日志每行前缀/slug/正文完整，无交错无乱码")
 checkEqual(t4dPayloads.count, t4dExpectedTotal, "T4d 并发日志每行正文唯一完整（无合并/覆盖）")
+
+// MARK: - 17. T4e：超时回收不崩溃 / forceUnmount 有界 / 刚挂载不可读不误卸载
+
+// 源码约束：超时分支绝不读取运行中进程的 terminationStatus；forceUnmount 超时转后台有界重试
+check(!boundedSrc.contains("status: p.terminationStatus, timedOut: true"),
+      "T4e BoundedProcess 超时分支不再读取运行中 terminationStatus")
+check(boundedSrc.contains("reapStatus ?? timedOutStatus") && boundedSrc.contains("ProcessExitMonitor"),
+      "T4e 超时仅在确认退出后取退出码，否则返回哨兵状态")
+check(boundedSrc.contains("return monitor.waitStatus(timeout: killGrace)"),
+      "T4e 终止回收最后阶段有界等待 waitUntilExit")
+check(smbMountSrc.contains("scheduleUnmountRetry(") && smbMountSrc.contains("unmountRetryScheduled"),
+      "T4e forceUnmount 超时转后台有界重试并去重")
+check(smbMountSrc.contains("SMB 卸载超时：已转后台重试，请检查 NAS 网络与响应"),
+      "T4e 卸载超时给出可操作错误提示")
+
+func t4eShQuote(_ s: String) -> String {
+    "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+}
+func t4eWaitProcessGone(_ pid: Int32, timeout: TimeInterval) -> Bool {
+    guard pid > 0 else { return false }
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if kill(pid, 0) != 0 && errno == ESRCH { return true }
+        usleep(20_000)
+    }
+    return kill(pid, 0) != 0 && errno == ESRCH
+}
+func t4eWait(timeout: TimeInterval, _ condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if condition() { return true }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+    }
+    return condition()
+}
+func t4eWriteScript(_ url: URL, _ content: String) -> Bool {
+    do {
+        try content.write(to: url, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        return true
+    } catch { return false }
+}
+final class T4eLogBox {
+    private let lock = NSLock()
+    private var items: [String] = []
+    func append(_ s: String) {
+        lock.lock()
+        items.append(s)
+        lock.unlock()
+    }
+    func snapshot() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
+    }
+    func contains(_ text: String) -> Bool {
+        snapshot().contains { $0.contains(text) }
+    }
+}
+
+let t4eBase = tmpRoot.appendingPathComponent("t4e", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4eBase, withIntermediateDirectories: true)
+
+// 17.1 正常子进程：退出码与输出保持正常
+let t4eOK = BoundedProcess.run(executable: "/bin/echo", arguments: ["t4e-hello"],
+                               timeout: 3, captureOutput: true)
+checkEqual(t4eOK.status, 0, "T4e 正常子进程退出码 0")
+check(!t4eOK.timedOut && t4eOK.output.contains("t4e-hello"), "T4e 正常子进程输出捕获正常")
+
+// 17.2 超时 + 忽略 SIGTERM：不崩溃、SIGKILL 回收、有界返回
+let t4ePidFile = t4eBase.appendingPathComponent("ignore-term.pid")
+let t4eIgnoreScript = "echo $$ > \(t4eShQuote(t4ePidFile.path)); trap '' TERM; exec /bin/sleep 30"
+let t4eIgnoreStart = Date()
+let t4eIgnoreResult = BoundedProcess.run(executable: "/bin/sh", arguments: ["-c", t4eIgnoreScript], timeout: 0.3)
+let t4eIgnoreElapsed = Date().timeIntervalSince(t4eIgnoreStart)
+check(t4eIgnoreResult.timedOut, "T4e 忽略 SIGTERM 的挂起子进程超时被识别")
+checkEqual(t4eIgnoreResult.status, 9, "T4e 超时后 SIGKILL 回收并返回真实退出码 9（不触发 terminationStatus 异常）")
+check(t4eIgnoreElapsed >= 0.25 && t4eIgnoreElapsed < 5.0,
+      "T4e 超时终止回收有界（\(String(format: "%.2f", t4eIgnoreElapsed))s）")
+let t4eIgnorePid = Int32(((try? String(contentsOf: t4ePidFile, encoding: .utf8)) ?? "")
+    .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+check(t4eWaitProcessGone(t4eIgnorePid, timeout: 2.0), "T4e 超时子进程已回收无孤儿")
+
+// 17.3 waitForExit 超时返回 false 并回收进程（调用方不再读 terminationStatus）
+let t4eWaitProc = Process()
+t4eWaitProc.executableURL = URL(fileURLWithPath: "/bin/sleep")
+t4eWaitProc.arguments = ["30"]
+t4eWaitProc.standardOutput = FileHandle.nullDevice
+t4eWaitProc.standardError = FileHandle.nullDevice
+let t4eWaitSpawned = (try? t4eWaitProc.run()) != nil
+let t4eWaitPID = t4eWaitSpawned ? t4eWaitProc.processIdentifier : 0
+let t4eWaitStart = Date()
+let t4eWaitNormalExit = t4eWaitSpawned ? BoundedProcess.waitForExit(t4eWaitProc, timeout: 0.25) : true
+let t4eWaitElapsed = Date().timeIntervalSince(t4eWaitStart)
+check(t4eWaitSpawned && !t4eWaitNormalExit, "T4e waitForExit 超时返回 false")
+check(t4eWaitElapsed < 3.0, "T4e waitForExit 超时有界（\(String(format: "%.2f", t4eWaitElapsed))s）")
+check(t4eWaitProcessGone(t4eWaitPID, timeout: 2.0), "T4e waitForExit 超时后进程已回收")
+
+// 17.4 forceUnmount 前景超时路径：不崩溃、有界返回、子进程回收、日志可操作
+check(ServerMount.forceUnmountHookForTesting == nil, "T4e forceUnmount 测试前置：无测试钩子")
+let t4eFgDir = t4eBase.appendingPathComponent("umount-fg", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4eFgDir, withIntermediateDirectories: true)
+let t4eFgMarker = t4eFgDir.appendingPathComponent("mounted")
+try? "1".write(to: t4eFgMarker, atomically: true, encoding: .utf8)
+let t4eFgPidFile = t4eFgDir.appendingPathComponent("umount.pid")
+let t4eFgScript = t4eFgDir.appendingPathComponent("fake-umount.sh")
+let t4eFgScriptOK = t4eWriteScript(t4eFgScript,
+    "#!/bin/sh\necho $$ > \(t4eShQuote(t4eFgPidFile.path))\nexec /bin/sleep 30\n")
+check(t4eFgScriptOK, "T4e 构造挂起 fake umount 脚本")
+var t4eFgLogs: [String] = []
+let t4eFgStart = Date()
+let t4eFgResult = ServerMount.forceUnmount(
+    path: t4eFgDir.path,
+    umountExecutable: t4eFgScript.path,
+    diskutilExecutable: "/usr/bin/false",
+    umountTimeout: 1.2,
+    diskutilTimeout: 1.2,
+    backgroundRetries: 0,
+    retryDelay: 0,
+    isMounted: { _ in FileManager.default.fileExists(atPath: t4eFgMarker.path) },
+    log: { t4eFgLogs.append($0) }
+)
+let t4eFgElapsed = Date().timeIntervalSince(t4eFgStart)
+check(!t4eFgResult, "T4e forceUnmount umount 超时返回未卸载")
+check(t4eFgElapsed >= 1.0 && t4eFgElapsed < 3.5, "T4e forceUnmount umount 超时有界（\(String(format: "%.2f", t4eFgElapsed))s）")
+check(t4eFgLogs.contains(where: { $0.contains("umount 超时") }),
+      "T4e forceUnmount 超时记录可操作日志")
+let t4eFgPid = Int32(((try? String(contentsOf: t4eFgPidFile, encoding: .utf8)) ?? "")
+    .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+check(t4eWaitProcessGone(t4eFgPid, timeout: 2.0), "T4e forceUnmount 超时子进程已回收")
+check(FileManager.default.fileExists(atPath: t4eFgMarker.path),
+      "T4e 超时后挂载状态保持，交由后台重试/用户处理")
+
+// 17.5 forceUnmount 超时转后台有界重试（第二次成功）
+let t4eBgDir = t4eBase.appendingPathComponent("umount-bg", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4eBgDir, withIntermediateDirectories: true)
+let t4eBgMarker = t4eBgDir.appendingPathComponent("mounted")
+try? "1".write(to: t4eBgMarker, atomically: true, encoding: .utf8)
+let t4eBgCount = t4eBgDir.appendingPathComponent("count")
+let t4eBgPidFile = t4eBgDir.appendingPathComponent("umount.pid")
+let t4eBgScript = t4eBgDir.appendingPathComponent("fake-umount-retry.sh")
+let t4eBgScriptContent = """
+#!/bin/sh
+c=$(cat \(t4eShQuote(t4eBgCount.path)) 2>/dev/null || echo 0)
+c=$((c + 1))
+echo "$c" > \(t4eShQuote(t4eBgCount.path))
+echo $$ > \(t4eShQuote(t4eBgPidFile.path))
+if [ "$c" -ge 2 ]; then
+  rm -f \(t4eShQuote(t4eBgMarker.path))
+  exit 0
+fi
+exec /bin/sleep 30
+"""
+check(t4eWriteScript(t4eBgScript, t4eBgScriptContent), "T4e 构造二次成功的 fake umount 脚本")
+let t4eBgLogs = T4eLogBox()
+let t4eBgResult = ServerMount.forceUnmount(
+    path: t4eBgDir.path,
+    umountExecutable: t4eBgScript.path,
+    diskutilExecutable: "/usr/bin/false",
+    umountTimeout: 1.2,
+    diskutilTimeout: 1.2,
+    backgroundRetries: 1,
+    retryDelay: 0.2,
+    isMounted: { _ in FileManager.default.fileExists(atPath: t4eBgMarker.path) },
+    log: { t4eBgLogs.append($0) }
+)
+check(!t4eBgResult, "T4e umount 超时首次返回未卸载并转后台重试")
+let t4eBgRecovered = t4eWait(timeout: 8.0) {
+    !FileManager.default.fileExists(atPath: t4eBgMarker.path)
+}
+check(t4eBgRecovered, "T4e 后台有界重试成功后挂载点已卸载")
+checkEqual((try? String(contentsOf: t4eBgCount, encoding: .utf8)) ?? "", "2\n",
+           "T4e 后台重试次数有界且恰好第二次成功")
+let t4eBgLogged = t4eWait(timeout: 2.0) { t4eBgLogs.contains("后台重试卸载成功") }
+check(t4eBgLogged, "T4e 后台重试成功记录日志")
+let t4eBgPid = Int32(((try? String(contentsOf: t4eBgPidFile, encoding: .utf8)) ?? "")
+    .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+check(t4eWaitProcessGone(t4eBgPid, timeout: 2.0), "T4e 后台重试无残留子进程")
+
+// 17.6 刚挂载/大目录首次枚举超时：宽限期内恢复可读，不触发 forceUnmount
+let t4eOrigMountProbe = ServerMount.mountProbeForTesting
+let t4eOrigReadableProbe = ServerMount.readableProbeForTesting
+let t4eOrigForceHook = ServerMount.forceUnmountHookForTesting
+let t4eOrigDesktopRoot = ServerMount.desktopRootOverrideForTesting
+let t4eOrigMountsRoot = ServerMount.mountsRootOverrideForTesting
+let t4eOrigReadyTimeout = ServerMount.smbMountReadyTimeout
+
+let t4eMountsRoot = t4eBase.appendingPathComponent("mounts", isDirectory: true)
+let t4eDesktopRoot = t4eBase.appendingPathComponent("desktop", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4eMountsRoot, withIntermediateDirectories: true)
+try? FileManager.default.createDirectory(at: t4eDesktopRoot, withIntermediateDirectories: true)
+ServerMount.mountsRootOverrideForTesting = t4eMountsRoot.path
+ServerMount.desktopRootOverrideForTesting = t4eDesktopRoot.path
+ServerMount.forceUnmountHookForTesting = nil
+
+func t4eMakeSMBProfile(_ name: String, slug: String, host: String = "127.0.0.1", port: Int = 1) -> ServerProfile {
+    var p = ServerProfile()
+    p.id = UUID()
+    p.name = name
+    p.host = host
+    p.port = port
+    p.username = "u"
+    p.protocolType = .smb
+    p.smbShare = "NIU"
+    p.remotePath = ""
+    p.password = ""
+    p.smbCredentialPending = false
+    return p
+}
+
+let t4eSlowProfile = t4eMakeSMBProfile("T4eSlowSMB", slug: "T4eSlowSMB")
+let t4eSlowMountPoint = "\(ServerMount.mountsRoot)/T4eSlowSMB"
+try? FileManager.default.createDirectory(atPath: t4eSlowMountPoint, withIntermediateDirectories: true)
+var t4eSlowReadableCalls = 0
+var t4eSlowHookCalls = 0
+ServerMount.mountProbeForTesting = { $0 == t4eSlowMountPoint }
+ServerMount.readableProbeForTesting = { _ in
+    t4eSlowReadableCalls += 1
+    // 模拟刚挂载/大目录首次枚举：前两次检查（含 doMount 初次判定）超时不可读，随后恢复
+    return t4eSlowReadableCalls >= 3
+}
+ServerMount.forceUnmountHookForTesting = { _ in
+    t4eSlowHookCalls += 1
+    return true
+}
+let t4eSlowMount = ServerMount(
+    profile: t4eSlowProfile,
+    slug: "T4eSlowSMB",
+    remoteName: "srv_t4e_slow",
+    confURL: t4eBase.appendingPathComponent("rclone.conf"),
+    rcloneURL: URL(fileURLWithPath: "/usr/bin/true"),
+    logURL: t4eBase.appendingPathComponent("slow.log")
+)
+let t4eSlowStart = Date()
+t4eSlowMount.start()
+let t4eSlowMounted = t4eWait(timeout: 5.0) { t4eSlowMount.mounted }
+let t4eSlowElapsed = Date().timeIntervalSince(t4eSlowStart)
+check(t4eSlowMounted, "T4e 刚挂载暂不可读经宽限期确认就绪后挂载成功")
+check(t4eSlowHookCalls == 0, "T4e 刚挂载/大目录首次枚举不可读不触发 forceUnmount")
+check(t4eSlowReadableCalls >= 3, "T4e 宽限期实际重试了可读性探测（\(t4eSlowReadableCalls) 次）")
+check(t4eSlowElapsed >= 0.2, "T4e 未在首次不可读时立即卸载（等待 \(String(format: "%.2f", t4eSlowElapsed))s）")
+checkEqual(t4eSlowMount.message, L("SMB 已挂载"), "T4e 恢复可读后状态为已挂载")
+t4eSlowMount.stopEverything(unmount: false)
+_ = t4eWait(timeout: 2.0) { !t4eSlowMount.started }
+
+// 17.7 宽限期后仍不可读：才进入 forceUnmount，超时给出可操作错误且不崩溃
+let t4eStuckProfile = t4eMakeSMBProfile("T4eStuckSMB", slug: "T4eStuckSMB")
+let t4eStuckMountPoint = "\(ServerMount.mountsRoot)/T4eStuckSMB"
+try? FileManager.default.createDirectory(atPath: t4eStuckMountPoint, withIntermediateDirectories: true)
+ServerMount.smbMountReadyTimeout = 0.3
+ServerMount.mountProbeForTesting = { $0 == t4eStuckMountPoint }
+ServerMount.readableProbeForTesting = { _ in false }
+var t4eStuckHookCalls = 0
+ServerMount.forceUnmountHookForTesting = { _ in
+    t4eStuckHookCalls += 1
+    return false
+}
+let t4eStuckMount = ServerMount(
+    profile: t4eStuckProfile,
+    slug: "T4eStuckSMB",
+    remoteName: "srv_t4e_stuck",
+    confURL: t4eBase.appendingPathComponent("rclone.conf"),
+    rcloneURL: URL(fileURLWithPath: "/usr/bin/true"),
+    logURL: t4eBase.appendingPathComponent("stuck.log")
+)
+let t4eStuckStart = Date()
+t4eStuckMount.start()
+let t4eStuckDone = t4eWait(timeout: 5.0) {
+    !t4eStuckMount.mounted && t4eStuckMount.message == L("SMB 卸载超时：已转后台重试，请检查 NAS 网络与响应")
+}
+let t4eStuckElapsed = Date().timeIntervalSince(t4eStuckStart)
+check(t4eStuckDone, "T4e 宽限期后仍不可读触发强制卸载并展示可操作错误")
+check(t4eStuckHookCalls == 1, "T4e 仅在宽限期耗尽后触发一次 forceUnmount")
+check(t4eStuckElapsed >= 0.25, "T4e 强制卸载前确实等待了宽限期（\(String(format: "%.2f", t4eStuckElapsed))s）")
+check(!t4eStuckMount.mounted, "T4e 卸载超时失败后不误报已挂载")
+t4eStuckMount.stopEverything(unmount: false)
+_ = t4eWait(timeout: 2.0) { !t4eStuckMount.started }
+
+ServerMount.smbMountReadyTimeout = t4eOrigReadyTimeout
+ServerMount.mountProbeForTesting = t4eOrigMountProbe
+ServerMount.readableProbeForTesting = t4eOrigReadableProbe
+ServerMount.forceUnmountHookForTesting = t4eOrigForceHook
+ServerMount.desktopRootOverrideForTesting = t4eOrigDesktopRoot
+ServerMount.mountsRootOverrideForTesting = t4eOrigMountsRoot
 
 // MARK: - 收尾：恢复测试钩子、清理临时目录、断言真实配置未变
 

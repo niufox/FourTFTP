@@ -614,10 +614,16 @@ struct SettingsView: View {
             }
             BoundedProcess.register(p)
             let done = BoundedProcess.waitForExit(p, timeout: 8)
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let output: String
+            if done {
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                output = String(data: data, encoding: .utf8) ?? ""
+            } else {
+                // 超时未确认退出：关闭 pipe 避免 readDataToEndOfFile 无限阻塞
+                output = ""
+            }
             try? pipe.fileHandleForReading.close()
             try? pipe.fileHandleForWriting.close()
-            let output = String(data: data, encoding: .utf8) ?? ""
             let mounted = done && p.terminationStatus == 0 && Self.isDirectoryMounted(mountPoint.path)
             if mounted {
                 completion(true, "")

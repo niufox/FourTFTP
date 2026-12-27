@@ -63,6 +63,10 @@ final class ServerMount: ObservableObject, Identifiable {
     static var mountsRootOverrideForTesting: String?
     /// 测试专用：覆盖桌面目录，避免隔离测试在真实 ~/Desktop 下建/删软链；生产环境为 nil。
     static var desktopRootOverrideForTesting: String?
+    /// 测试专用：覆盖挂载状态 / 可读性 / 强制卸载探测，生产环境为 nil（不触碰真实卷）。
+    static var mountProbeForTesting: ((String) -> Bool)?
+    static var readableProbeForTesting: ((String) -> Bool)?
+    static var forceUnmountHookForTesting: ((String) -> Bool)?
 
     /// 所有卷统一挂在 ~/Mounts 下（普通用户有写权限，挂载不需要 root）
     static var mountsRoot: String {
@@ -80,11 +84,19 @@ final class ServerMount: ObservableObject, Identifiable {
 
     static let expectedFSTypes: Set<String> = ["webdav", "smbfs"]
     private static let smbMountTimeout: TimeInterval = 20
-    /// mount_smbfs 退出码 0 后等待卷出现且可读的有界窗口：刚挂载时首次目录枚举可能超时，不能立即误判失败
-    static let smbMountReadyTimeout: TimeInterval = 8
+    /// mount_smbfs 退出码 0 后以及已挂载但暂不可读时等待卷出现且可读的有界宽限期：
+    /// 刚挂载或大目录首次枚举可能超过单次检查窗口，不能立即误判失败并强制卸载。
+    static var smbMountReadyTimeout: TimeInterval = 15
     private static let smbMountReadyPollInterval: TimeInterval = 0.25
     /// 凭据擦除超时兜底：认证/挂载始终未完成或 mount_smbfs 成为孤儿进程时的最长明文驻留时间
     private static let smbPasswordTimeout: TimeInterval = 10
+    /// 强制卸载：前景 umount / diskutil 有界超时，超时后转后台有界重试，绝不无限阻塞。
+    static let umountTimeout: TimeInterval = 8
+    static let diskutilUnmountTimeout: TimeInterval = 10
+    static let unmountBackgroundRetries = 2
+    static let unmountRetryDelay: TimeInterval = 2.0
+    private static let unmountRetryLock = NSLock()
+    private static var unmountRetryScheduled: Set<String> = []
 
     var isSMB: Bool { profile.protocolType == .smb }
     var mountPoint: String { "\(Self.mountsRoot)/\(slug)" }
@@ -190,10 +202,11 @@ final class ServerMount: ObservableObject, Identifiable {
     /// 退出时先卸载本机的 smbfs/webdav 卷，再交给 AppModel 一次性 BoundedProcess.killAll()
     func terminateChildren() {
         if isVolumeMounted() {
-            Self.forceUnmount(path: mountPoint)
+            Self.forceUnmount(path: mountPoint, backgroundRetries: 0,
+                              log: { [weak self] msg in self?.appendLog(msg) })
         }
         clearSMBPasswordNow()
-        rcloneProc?.terminate()
+        if let d = rcloneProc, d.isRunning { d.terminate() }
     }
 
     /// 阻塞式收尾：卸载 → 停服务 → 清别名（删除服务器时用，勿在主线程调用）
@@ -235,7 +248,8 @@ final class ServerMount: ObservableObject, Identifiable {
                 Self.removeAlias(at: old)
             }
             if oldSlug != newSlug {
-                Self.forceUnmount(path: "\(Self.mountsRoot)/\(oldSlug)")
+                Self.forceUnmount(path: "\(Self.mountsRoot)/\(oldSlug)",
+                                  log: { [weak self] msg in self?.appendLog(msg) })
             }
             if switchedFromSMB {
                 SMBHomeFiles.removeSMBHome(self.smbHomeURL)
@@ -612,19 +626,26 @@ final class ServerMount: ObservableObject, Identifiable {
 
     /// 检查真实挂载点是否是受支持的文件系统
     private func isVolumeMounted() -> Bool {
+        if let probe = Self.mountProbeForTesting { return probe(mountPoint) }
+        return Self.isPathMounted(mountPoint)
+    }
+
+    /// 判断路径当前是否挂载着本 app 支持的 smbfs/webdav 卷（普通目录不算挂载）。
+    static func isPathMounted(_ path: String) -> Bool {
         var fs = statfs()
-        if statfs(mountPoint, &fs) != 0 { return false }
+        if statfs(path, &fs) != 0 { return false }
         let type = withUnsafeBytes(of: fs.f_fstypename) { raw -> String in
             guard let base = raw.bindMemory(to: CChar.self).baseAddress else { return "" }
             return String(cString: base)
         }
-        return Self.expectedFSTypes.contains(type)
+        return expectedFSTypes.contains(type)
     }
 
     /// 真实可读性检查：仅 SMB 使用，有界超时避免卡死的目录枚举拖死主线程/队列。
     /// SFTP 保持 746485d 的判定，不要求目录非空（健康空目录不得反复卸载重挂）。
     private func isMountReadable() -> Bool {
-        let timeout: TimeInterval = 2.0
+        if let probe = Self.readableProbeForTesting { return probe(mountPoint) }
+        let timeout: TimeInterval = 5.0
         let sem = DispatchSemaphore(value: 0)
         var readable = false
         DispatchQueue.global(qos: .utility).async {
@@ -643,8 +664,20 @@ final class ServerMount: ObservableObject, Identifiable {
         // 已挂载时同样要求有界可读性检查，避免卡死的 smbfs 被误判为就绪
         if isVolumeMounted() {
             if isSMB && !isMountReadable() {
-                appendLog("挂载点已存在但不可读，先强制卸载")
-                performUmount()
+                // 刚挂载/大目录首次枚举可能超出单次检查窗口：先在宽限期轮询可读性，
+                // 宽限期后仍不可读才强制卸载，避免误卸健康挂载点。
+                appendLog("挂载点暂不可读，等待宽限期确认（\(Int(Self.smbMountReadyTimeout)) 秒）")
+                if waitForSMBMountReady(timeout: Self.smbMountReadyTimeout) {
+                    ensureDesktopAliasIfNeeded()
+                    return true
+                }
+                appendLog("挂载点在宽限期后仍不可读，准备强制卸载")
+                if !performUmount() {
+                    let msg = L("SMB 卸载超时：已转后台重试，请检查 NAS 网络与响应")
+                    mountFailureMessage = msg
+                    publish { self.message = msg }
+                    return false
+                }
             } else {
                 ensureDesktopAliasIfNeeded()
                 return true
@@ -748,17 +781,20 @@ final class ServerMount: ObservableObject, Identifiable {
         let r = BoundedProcess.waitForExit(p, timeout: Self.smbMountTimeout)
         // 进程已确认退出（或超时被终止）：此时立即擦除，不再等任何固定延迟
         scrubSMBPassword()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        try? pipe.fileHandleForReading.close()
-        try? pipe.fileHandleForWriting.close()
-        let output = String(data: data, encoding: .utf8) ?? ""
         if !r {
+            // 超时/未能确认退出时绝不阻塞读取 pipe（子进程仍存活会无限阻塞）
+            try? pipe.fileHandleForReading.close()
+            try? pipe.fileHandleForWriting.close()
             let msg = L("SMB 挂载超时，已终止以避免 Finder 卡死")
             mountFailureMessage = msg
             appendLog("mount_smbfs 超时，已终止（避免 Finder 卡死）")
             publish { self.message = msg }
             return false
         }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        try? pipe.fileHandleForReading.close()
+        try? pipe.fileHandleForWriting.close()
+        let output = String(data: data, encoding: .utf8) ?? ""
         let exitStatus = p.terminationStatus
         // mount_smbfs 退出码 0 时卷在刚挂载瞬间可能尚未出现在检查窗口内或首次目录枚举超时：
         // 有界轮询等待就绪，避免把成功命令误记为“mount_smbfs 失败，退出码 0”。
@@ -859,28 +895,193 @@ final class ServerMount: ObservableObject, Identifiable {
         return n.isEmpty ? slug : n
     }
 
-    private func performUmount() {
+    @discardableResult
+    private func performUmount() -> Bool {
         guard isVolumeMounted() else {
             // umount 失败或挂载点已消失时，仍清掉可能残留的桌面软链与子目录软链
             removeDesktopAlias()
             removeSMBSubAlias()
-            return
+            return true
         }
-        Self.forceUnmount(path: mountPoint)
+        let ok: Bool
+        if let hook = Self.forceUnmountHookForTesting {
+            ok = hook(mountPoint)
+        } else {
+            ok = Self.forceUnmount(path: mountPoint, log: { [weak self] msg in self?.appendLog(msg) })
+        }
         removeSMBSubAlias()
         removeDesktopAlias()
-        appendLog("已卸载 \(mountPoint)")
+        if ok {
+            appendLog("已卸载 \(mountPoint)")
+        } else {
+            appendLog("卸载未完成 \(mountPoint)：已转后台有界重试，请检查 NAS 网络与响应")
+        }
+        return ok
     }
 
-    private static func forceUnmount(path: String) {
-        var fs = statfs()
-        guard statfs(path, &fs) == 0 else { return }
-        _ = BoundedProcess.run(executable: "/sbin/umount", arguments: [path], timeout: 8)
-        var fs2 = statfs()
-        if statfs(path, &fs2) == 0 {
-            _ = BoundedProcess.run(executable: "/usr/sbin/diskutil",
-                                  arguments: ["unmount", "force", path], timeout: 10)
+    private enum UnmountAttemptOutcome {
+        case unmounted
+        case timedOut
+        case failed
+    }
+
+    /// 单次有界强制卸载尝试：umount 超时立即终止回收并返回（不再同步叠加 diskutil 阻塞）；
+    /// 仅 umount 正常失败且仍挂载时才尝试 diskutil unmount force。
+    private static func performUnmountAttempt(
+        path: String,
+        umountExecutable: String,
+        diskutilExecutable: String,
+        umountTimeout: TimeInterval,
+        diskutilTimeout: TimeInterval,
+        isMounted: (String) -> Bool,
+        log: (String) -> Void
+    ) -> UnmountAttemptOutcome {
+        guard isMounted(path) else { return .unmounted }
+        let r = BoundedProcess.run(executable: umountExecutable, arguments: [path], timeout: umountTimeout)
+        if r.timedOut {
+            log("umount 超时（\(Int(umountTimeout)) 秒）：已终止并回收子进程 \(path)")
         }
+        if !isMounted(path) { return .unmounted }
+        if r.timedOut { return .timedOut }
+        let d = BoundedProcess.run(executable: diskutilExecutable,
+                                   arguments: ["unmount", "force", path],
+                                   timeout: diskutilTimeout)
+        if d.timedOut {
+            log("diskutil unmount force 超时（\(Int(diskutilTimeout)) 秒）：已终止并回收子进程 \(path)")
+        }
+        if !isMounted(path) { return .unmounted }
+        return d.timedOut ? .timedOut : .failed
+    }
+
+    /// 有界强制卸载：前景尝试超时/失败时，转入后台固定次数有界重试并上报可操作错误。
+    /// 返回 true 表示已确认卸载；false 表示卸载未完成（后台仍可能有界重试）。
+    @discardableResult
+    static func forceUnmount(
+        path: String,
+        umountExecutable: String = "/sbin/umount",
+        diskutilExecutable: String = "/usr/sbin/diskutil",
+        umountTimeout: TimeInterval = ServerMount.umountTimeout,
+        diskutilTimeout: TimeInterval = ServerMount.diskutilUnmountTimeout,
+        backgroundRetries: Int = ServerMount.unmountBackgroundRetries,
+        retryDelay: TimeInterval = ServerMount.unmountRetryDelay,
+        isMounted: @escaping (String) -> Bool = { ServerMount.isPathMounted($0) },
+        log: @escaping (String) -> Void = { _ in }
+    ) -> Bool {
+        if let hook = forceUnmountHookForTesting { return hook(path) }
+        let outcome = performUnmountAttempt(
+            path: path,
+            umountExecutable: umountExecutable,
+            diskutilExecutable: diskutilExecutable,
+            umountTimeout: umountTimeout,
+            diskutilTimeout: diskutilTimeout,
+            isMounted: isMounted,
+            log: log
+        )
+        if outcome == .unmounted { return true }
+        if backgroundRetries > 0 {
+            log("SMB 卸载超时：已转后台有界重试（最多 \(backgroundRetries) 次），请检查 NAS 网络与响应")
+            scheduleUnmountRetry(
+                path: path,
+                remaining: backgroundRetries,
+                delay: retryDelay,
+                umountExecutable: umountExecutable,
+                diskutilExecutable: diskutilExecutable,
+                umountTimeout: umountTimeout,
+                diskutilTimeout: diskutilTimeout,
+                isMounted: isMounted,
+                log: log
+            )
+        } else {
+            log("SMB 卸载失败或超时：\(path) 仍被占用，请退出占用程序并检查 NAS 网络后重试")
+        }
+        return false
+    }
+
+    /// 后台有界重试：同一路径只允许一条重试链，最多 remaining 次，不无限重试/不阻塞调用队列。
+    private static func scheduleUnmountRetry(
+        path: String,
+        remaining: Int,
+        delay: TimeInterval,
+        umountExecutable: String,
+        diskutilExecutable: String,
+        umountTimeout: TimeInterval,
+        diskutilTimeout: TimeInterval,
+        isMounted: @escaping (String) -> Bool,
+        log: @escaping (String) -> Void
+    ) {
+        unmountRetryLock.lock()
+        let inserted = unmountRetryScheduled.insert(path).inserted
+        unmountRetryLock.unlock()
+        guard inserted else { return }
+        runUnmountRetryStep(
+            path: path,
+            remaining: remaining,
+            delay: delay,
+            umountExecutable: umountExecutable,
+            diskutilExecutable: diskutilExecutable,
+            umountTimeout: umountTimeout,
+            diskutilTimeout: diskutilTimeout,
+            isMounted: isMounted,
+            log: log
+        )
+    }
+
+    private static func runUnmountRetryStep(
+        path: String,
+        remaining: Int,
+        delay: TimeInterval,
+        umountExecutable: String,
+        diskutilExecutable: String,
+        umountTimeout: TimeInterval,
+        diskutilTimeout: TimeInterval,
+        isMounted: @escaping (String) -> Bool,
+        log: @escaping (String) -> Void
+    ) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0, delay)) {
+            if !isMounted(path) {
+                finishUnmountRetry(path: path, log: log, message: "SMB 后台重试：挂载点已卸载 \(path)")
+                return
+            }
+            let outcome = performUnmountAttempt(
+                path: path,
+                umountExecutable: umountExecutable,
+                diskutilExecutable: diskutilExecutable,
+                umountTimeout: umountTimeout,
+                diskutilTimeout: diskutilTimeout,
+                isMounted: isMounted,
+                log: log
+            )
+            if outcome == .unmounted || !isMounted(path) {
+                finishUnmountRetry(path: path, log: log, message: "SMB 后台重试卸载成功 \(path)")
+                return
+            }
+            if remaining > 1 {
+                runUnmountRetryStep(
+                    path: path,
+                    remaining: remaining - 1,
+                    delay: delay,
+                    umountExecutable: umountExecutable,
+                    diskutilExecutable: diskutilExecutable,
+                    umountTimeout: umountTimeout,
+                    diskutilTimeout: diskutilTimeout,
+                    isMounted: isMounted,
+                    log: log
+                )
+            } else {
+                finishUnmountRetry(
+                    path: path,
+                    log: log,
+                    message: "SMB 卸载后台重试仍失败：挂载点 \(path) 仍被占用，请检查 NAS 连接并在访达中退出占用程序"
+                )
+            }
+        }
+    }
+
+    private static func finishUnmountRetry(path: String, log: (String) -> Void, message: String) {
+        unmountRetryLock.lock()
+        unmountRetryScheduled.remove(path)
+        unmountRetryLock.unlock()
+        log(message)
     }
 
     /// 桌面软链目标：SMB 有子目录时先建挂载点内的软链，桌面指向该软链；
@@ -977,7 +1178,7 @@ final class ServerMount: ObservableObject, Identifiable {
             // 仍在当前配置中的挂载由 ServerMount 自己管理
             if ProtocolLogic.isManagedSMBMount(name: name, configuredSlugs: known) { continue }
             log("清理孤儿 smbfs 挂载 \(path)")
-            forceUnmount(path: path)
+            forceUnmount(path: path, log: log)
             removeDesktopAliasesPointing(to: path)
         }
     }

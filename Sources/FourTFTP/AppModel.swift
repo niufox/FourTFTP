@@ -233,9 +233,13 @@ final class AppModel: ObservableObject {
         defer { BoundedProcess.unregister(p) }
         input.fileHandleForWriting.write(Data(password.utf8))
         try? input.fileHandleForWriting.close()
+        // 有界等待退出并回收，避免 rclone obscure 卡死阻塞；仅确认退出后才读取 terminationStatus
+        guard BoundedProcess.waitForExit(p, timeout: 10) else {
+            try? output.fileHandleForReading.close()
+            return nil
+        }
         let data = output.fileHandleForReading.readDataToEndOfFile()
         try? output.fileHandleForReading.close()
-        p.waitUntilExit()
         let s = String(data: data, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return p.terminationStatus == 0 && !s.isEmpty ? s : nil
