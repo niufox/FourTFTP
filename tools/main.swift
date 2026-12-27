@@ -2738,6 +2738,203 @@ check(t4iClearRetryDone, "T4i P2-4 清除 exhausted 后新后台重试链有界�
 checkEqual(t4iText(t4iClearCount), "5\n",
            "T4i P2-4 清除 exhausted 后新增前景+后台各 1 次共 5 次")
 
+// MARK: - 20. T4i-r2：后台 validate 慢 cancelIf 窗口内状态变化不得启动 umount/diskutil
+
+let t4kRetrySlice: String = {
+    guard let start = smbMountSrc.range(of: "private static func runUnmountRetryStep"),
+          let end = smbMountSrc.range(of: "/// 桌面软链目标") else { return "" }
+    return String(smbMountSrc[start.lowerBound..<end.lowerBound])
+}()
+func t4kOrdered(_ haystack: String, _ needles: [String]) -> Bool {
+    var cursor = haystack.startIndex
+    for needle in needles {
+        guard let r = haystack.range(of: needle, range: cursor..<haystack.endIndex) else { return false }
+        cursor = r.upperBound
+    }
+    return true
+}
+check(t4kOrdered(t4kRetrySlice, [
+    "let validate: () -> String? = {",
+    "if cancelIf?() == true",
+    "guard isUnmountRetryPlanValid(path: path, token: token, generation: generation)",
+    "guard isMounted(path)",
+    "guard let current = currentMountIdentity(path), current == identity"
+]), "T4i-r2 P1-1 后台 validate 先 cancelIf 再执行全部快速状态校验")
+check(!smbMountSrc.contains("不执行旧卸载") &&
+      smbMountSrc.contains("计划此前已被取消"),
+      "T4i-r2 P1-1 后台取消日志不静默且无与子进程执行矛盾的表述")
+
+let t4kBase = tmpRoot.appendingPathComponent("t4k", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4kBase, withIntermediateDirectories: true)
+
+func t4kSlowCancelIf(calls: T4hLockedBox<Int>, started: URL, gate: URL,
+                     blockingFrom: Int) -> () -> Bool {
+    return {
+        let n = calls.get() + 1
+        calls.set(n)
+        if n >= blockingFrom {
+            FileManager.default.createFile(atPath: started.path, contents: Data())
+            var waited = 0
+            while !FileManager.default.fileExists(atPath: gate.path) && waited < 800 {
+                usleep(10_000)
+                waited += 1
+            }
+        }
+        return false
+    }
+}
+
+func t4kMakeCase(_ name: String) -> (dir: URL, marker: URL, count: URL,
+                                     umount: URL, diskLog: URL, disk: URL) {
+    let dir = t4kBase.appendingPathComponent(name, isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let marker = dir.appendingPathComponent("mounted")
+    try? "1".write(to: marker, atomically: true, encoding: .utf8)
+    let count = dir.appendingPathComponent("umount.count")
+    let diskLog = dir.appendingPathComponent("diskutil.log")
+    let umount = dir.appendingPathComponent("fake-umount.sh")
+    let disk = dir.appendingPathComponent("fake-diskutil.sh")
+    _ = t4iWriteCountingFailUmount(umount, count: count)
+    _ = t4iWriteRecorder(disk, logFile: diskLog)
+    return (dir, marker, count, umount, diskLog, disk)
+}
+
+// 20.1 后台慢 cancelIf 阻塞期间卷身份 A→B：不得启动后台 umount/diskutil
+t4iIdentityBox.set(t4hIdA)
+let t4kIdCase = t4kMakeCase("slow-cancel-identity-change")
+let t4kIdStarted = t4kIdCase.dir.appendingPathComponent("cancel.started")
+let t4kIdGate = t4kIdCase.dir.appendingPathComponent("cancel.gate")
+let t4kIdCalls = T4hLockedBox(0)
+let t4kIdLogs = T4eLogBox()
+let t4kIdResult = ServerMount.forceUnmount(
+    path: t4kIdCase.dir.path,
+    umountExecutable: t4kIdCase.umount.path,
+    diskutilExecutable: t4kIdCase.disk.path,
+    umountTimeout: 8.0,
+    diskutilTimeout: 8.0,
+    backgroundRetries: 1,
+    retryDelay: 0.05,
+    isMounted: { _ in FileManager.default.fileExists(atPath: t4kIdCase.marker.path) },
+    log: { t4kIdLogs.append($0) },
+    isSMB: true,
+    cancelIf: t4kSlowCancelIf(calls: t4kIdCalls, started: t4kIdStarted,
+                              gate: t4kIdGate, blockingFrom: 3)
+)
+check(t4kIdResult == .failed, "T4i-r2 P1-1 慢 cancelIf 身份变化用例：前景失败并调度")
+let t4kIdSlowEntered = t4eWait(timeout: 10.0) {
+    FileManager.default.fileExists(atPath: t4kIdStarted.path)
+}
+check(t4kIdSlowEntered, "T4i-r2 P1-1 后台 validate 已进入慢 cancelIf（屏障就绪）")
+checkEqual(t4iText(t4kIdCase.count), "1\n",
+           "T4i-r2 P1-1 后台慢 cancelIf 返回前仅前景 umount 1 次")
+t4iIdentityBox.set(t4hIdB)
+FileManager.default.createFile(atPath: t4kIdGate.path, contents: Data())
+let t4kIdCancelled = t4eWait(timeout: 10.0) {
+    t4kIdLogs.contains("挂载身份已变化")
+}
+check(t4kIdCancelled, "T4i-r2 P1-1 慢 cancelIf 窗口内身份 A→B 后取消后台重试并记录日志")
+_ = t4eWait(timeout: 0.3) { false }
+checkEqual(t4iText(t4kIdCase.count), "1\n",
+           "T4i-r2 P1-1 慢 cancelIf 窗口内身份变化后后台 umount 调用数不增加")
+checkEqual(t4iLineCount(t4kIdCase.diskLog), 1,
+           "T4i-r2 P1-1 慢 cancelIf 窗口内身份变化后后台 diskutil 未启动（仅前景 1 次）")
+check(!t4kIdLogs.contains("不执行旧卸载") &&
+      !ServerMount.hasScheduledUnmountRetryForTesting(t4kIdCase.dir.path),
+      "T4i-r2 P1-1 身份变化取消日志无矛盾且计划已移除")
+
+// 20.2 后台慢 cancelIf 阻塞期间 invalidate：generation 已递增、计划已移除，仍不得启动 umount
+t4iIdentityBox.set(t4hIdA)
+let t4kInvCase = t4kMakeCase("slow-cancel-invalidate")
+let t4kInvStarted = t4kInvCase.dir.appendingPathComponent("cancel.started")
+let t4kInvGate = t4kInvCase.dir.appendingPathComponent("cancel.gate")
+let t4kInvCalls = T4hLockedBox(0)
+let t4kInvLogs = T4eLogBox()
+let t4kInvResult = ServerMount.forceUnmount(
+    path: t4kInvCase.dir.path,
+    umountExecutable: t4kInvCase.umount.path,
+    diskutilExecutable: t4kInvCase.disk.path,
+    umountTimeout: 8.0,
+    diskutilTimeout: 8.0,
+    backgroundRetries: 1,
+    retryDelay: 0.05,
+    isMounted: { _ in FileManager.default.fileExists(atPath: t4kInvCase.marker.path) },
+    log: { t4kInvLogs.append($0) },
+    isSMB: true,
+    cancelIf: t4kSlowCancelIf(calls: t4kInvCalls, started: t4kInvStarted,
+                              gate: t4kInvGate, blockingFrom: 3)
+)
+check(t4kInvResult == .failed, "T4i-r2 P1-1 慢 cancelIf invalidate 用例：前景失败并调度")
+let t4kInvSlowEntered = t4eWait(timeout: 10.0) {
+    FileManager.default.fileExists(atPath: t4kInvStarted.path)
+}
+check(t4kInvSlowEntered, "T4i-r2 P1-1 后台 validate 已进入慢 cancelIf（屏障就绪）")
+let t4kInvGenBefore = ServerMount.unmountRetryGenerationForTesting(t4kInvCase.dir.path)
+let t4kInvDone = T4hLockedBox(false)
+let t4kInvOuterLogs = T4eLogBox()
+DispatchQueue.global(qos: .utility).async {
+    ServerMount.invalidateUnmountRetry(for: t4kInvCase.dir.path, reason: "测试新挂载成功",
+                                       log: { t4kInvOuterLogs.append($0) })
+    t4kInvDone.set(true)
+}
+let t4kInvGenAdvanced = t4eWait(timeout: 10.0) {
+    ServerMount.unmountRetryGenerationForTesting(t4kInvCase.dir.path) != t4kInvGenBefore
+}
+check(t4kInvGenAdvanced && !t4kInvDone.get(),
+      "T4i-r2 P1-1 慢 cancelIf 期间 invalidate 已原子失效并等待路径锁")
+FileManager.default.createFile(atPath: t4kInvGate.path, contents: Data())
+let t4kInvBgLogged = t4eWait(timeout: 10.0) {
+    t4kInvLogs.contains("后台重试链已失效")
+}
+check(t4kInvBgLogged,
+      "T4i-r2 P1-1 计划已被 invalidate 移除时后台取消日志仍被记录（不静默吞掉）")
+let t4kInvReturned = t4eWait(timeout: 10.0) { t4kInvDone.get() }
+check(t4kInvReturned, "T4i-r2 P1-1 后台 attempt 退出后 invalidate 返回")
+check(t4kInvOuterLogs.contains("已取消"), "T4i-r2 P1-1 invalidate 记录取消日志")
+_ = t4eWait(timeout: 0.3) { false }
+checkEqual(t4iText(t4kInvCase.count), "1\n",
+           "T4i-r2 P1-1 慢 cancelIf 期间 invalidate 后后台 umount 调用数不增加")
+checkEqual(t4iLineCount(t4kInvCase.diskLog), 1,
+           "T4i-r2 P1-1 慢 cancelIf 期间 invalidate 后后台 diskutil 未启动（仅前景 1 次）")
+check(!t4kInvLogs.contains("不执行旧卸载") &&
+      !ServerMount.hasScheduledUnmountRetryForTesting(t4kInvCase.dir.path),
+      "T4i-r2 P1-1 invalidate 场景日志无矛盾且无残留计划")
+
+// 20.3 后台 cancelIf 返回 true：直接取消且不启动后台 umount/diskutil
+t4iIdentityBox.set(t4hIdA)
+let t4kTrueCase = t4kMakeCase("slow-cancel-true")
+let t4kTrueCalls = T4hLockedBox(0)
+let t4kTrueLogs = T4eLogBox()
+let t4kTrueResult = ServerMount.forceUnmount(
+    path: t4kTrueCase.dir.path,
+    umountExecutable: t4kTrueCase.umount.path,
+    diskutilExecutable: t4kTrueCase.disk.path,
+    umountTimeout: 8.0,
+    diskutilTimeout: 8.0,
+    backgroundRetries: 1,
+    retryDelay: 0.05,
+    isMounted: { _ in FileManager.default.fileExists(atPath: t4kTrueCase.marker.path) },
+    log: { t4kTrueLogs.append($0) },
+    isSMB: true,
+    cancelIf: {
+        let n = t4kTrueCalls.get() + 1
+        t4kTrueCalls.set(n)
+        return n >= 3
+    }
+)
+check(t4kTrueResult == .failed && t4kTrueCalls.get() == 2,
+      "T4i-r2 P1-1 后台 cancelIf true 用例：前景仅调用两次 cancelIf 后失败并调度")
+let t4kTrueCancelled = t4eWait(timeout: 10.0) {
+    t4kTrueLogs.contains("已恢复可读/健康，不再需要卸载")
+}
+check(t4kTrueCancelled, "T4i-r2 P1-1 后台 cancelIf 返回 true 直接取消并记录日志")
+_ = t4eWait(timeout: 0.3) { false }
+checkEqual(t4iText(t4kTrueCase.count), "1\n",
+           "T4i-r2 P1-1 后台 cancelIf true 时不启动后台 umount")
+checkEqual(t4iLineCount(t4kTrueCase.diskLog), 1,
+           "T4i-r2 P1-1 后台 cancelIf true 时不启动后台 diskutil（仅前景 1 次）")
+check(!ServerMount.hasScheduledUnmountRetryForTesting(t4kTrueCase.dir.path),
+      "T4i-r2 P1-1 后台 cancelIf true 后计划已移除")
+
 ServerMount.mountIdentityProviderForTesting = t4iOrigIdentityProvider
 
 // MARK: - 收尾：恢复测试钩子、清理临时目录、断言真实配置未变

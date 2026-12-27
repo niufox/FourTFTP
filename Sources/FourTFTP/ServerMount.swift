@@ -1326,7 +1326,9 @@ final class ServerMount: ObservableObject, Identifiable {
             unmountRetryScheduled.removeValue(forKey: path)
         }
         unmountRetryLock.unlock()
-        if owned { log(message) }
+        // 计划可能已被 invalidate 移除（owned == false）；仍要记录本次后台取消，
+        // 不能静默吞掉，否则无法解释子进程为何未继续启动。
+        log(owned ? message : "\(message)（计划此前已被取消）")
     }
 
     private static func finishUnmountRetry(path: String, token: UUID, identity: MountIdentity,
@@ -1424,8 +1426,13 @@ final class ServerMount: ObservableObject, Identifiable {
             lock.lock()
             defer { lock.unlock() }
             guard isUnmountRetryPlanValid(path: path, token: token, generation: generation) else { return }
-            // 每次启动 umount / diskutil 前都重新校验：token/generation、isMounted、卷身份、cancelIf。
+            // 与前景 validate 一致：先执行可能阻塞数秒的 cancelIf；返回后紧邻子进程启动前
+            // 立即重新校验全部快速状态（计划 token/generation、是否仍挂载、卷身份），
+            // 避免慢 cancelIf 窗口内状态变化后仍启动 umount/diskutil。
             let validate: () -> String? = {
+                if cancelIf?() == true {
+                    return "\(prefix)已取消：\(path) 已恢复可读/健康，不再需要卸载"
+                }
                 guard isUnmountRetryPlanValid(path: path, token: token, generation: generation) else {
                     return "\(prefix)已取消：\(path) 的后台重试链已失效（token/generation 不匹配）"
                 }
@@ -1433,10 +1440,7 @@ final class ServerMount: ObservableObject, Identifiable {
                     return "\(prefix)已取消：\(path) 已不再挂载"
                 }
                 guard let current = currentMountIdentity(path), current == identity else {
-                    return "\(prefix)已取消：\(path) 挂载身份已变化（可能已重新挂载或换成其它卷），不执行旧卸载"
-                }
-                if cancelIf?() == true {
-                    return "\(prefix)已取消：\(path) 已恢复可读/健康，不再需要卸载"
+                    return "\(prefix)已取消：\(path) 挂载身份已变化（可能已重新挂载或换成其它卷）"
                 }
                 return nil
             }
