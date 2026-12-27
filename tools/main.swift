@@ -714,8 +714,8 @@ check(settingsSrcForDiscovery.contains("TextField(L(\"在 NAS 管理 App 中查�
       "设置界面保留手填覆盖")
 check(settingsSrcForDiscovery.contains("Button(discoveringShares ? L(\"发现中…\") : L(\"发现共享\"))"),
       "设置界面提供「发现共享」按钮")
-check(settingsSrcForDiscovery.contains("ProtocolLogic.validateSMBShare(share) == .empty"),
-      "连接测试在未填共享名时触发自动发现")
+check(settingsSrcForDiscovery.contains("if ProtocolLogic.validateSMBShare(current) == .empty"),
+      "连接测试在主线程读取最新共享名，未填时触发自动发现")
 check(settingsSrcForDiscovery.contains("if p.protocolType == .smb && ProtocolLogic.validateSMBShare(p.smbShare) == .empty"),
       "保存时未填共享名自动发现并选第一个可用 Disk 共享")
 check(!settingsSrcForDiscovery.contains("password") || !settingsSrcForDiscovery.contains("smbutilViewArguments"),

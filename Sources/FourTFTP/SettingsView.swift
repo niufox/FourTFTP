@@ -512,12 +512,19 @@ struct SettingsView: View {
         let h = draft.host.trimmingCharacters(in: .whitespaces)
         let p = draft.port
         let proto = draft.protocolType
-        let share = draft.smbShare.trimmingCharacters(in: .whitespacesAndNewlines)
         DispatchQueue.global().async {
             let ok = Self.probe(h, p)
-            if proto == .smb && ok && ProtocolLogic.validateSMBShare(share) == .empty {
-                // 未填共享名时自动拉取列表并提示/自动选第一个可用 Disk 共享
-                DispatchQueue.main.async { self.discoverShares(autoSelect: true) }
+            if proto == .smb && ok {
+                // 未填共享名时在后台拉取列表并提示/自动选第一个可用 Disk 共享
+                DispatchQueue.main.async {
+                    let current = self.draft.smbShare.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if ProtocolLogic.validateSMBShare(current) == .empty {
+                        self.discoverShares(autoSelect: true)
+                    } else {
+                        self.testing = false
+                        self.testResult = L("✓ 端口可达")
+                    }
+                }
                 return
             }
             DispatchQueue.main.async {
