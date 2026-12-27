@@ -9,6 +9,21 @@ struct MountIdentity: Equatable {
     let mntfrom: String
 }
 
+/// 前景/单次强制卸载结果：区分已卸载 / 因卷恢复健康或挂载变化而取消 / 失败。
+enum ForceUnmountOutcome: Equatable {
+    case unmounted
+    case cancelledHealthy
+    case failed
+}
+
+/// 后台卸载重试的真实调度结果，供调用方按结果生成一致文案。
+enum UnmountRetryScheduleResult: Equatable {
+    case scheduled
+    case skippedExisting
+    case skippedExhausted
+    case skippedInvalidated
+}
+
 /// 一台服务器对应一个实例：
 /// - SFTP：rclone WebDAV 守护 + /sbin/mount_webdav 挂到 ~/Mounts/<slug>（原路径零回归）
 /// - SMB：macOS 原生 /sbin/mount_smbfs 挂到 ~/Mounts/<slug>，凭据存钥匙串，隔离 HOME 的 0600 nsmb.conf 仅认证期含密码
@@ -105,6 +120,9 @@ final class ServerMount: ObservableObject, Identifiable {
     static let unmountRetryDelay: TimeInterval = 2.0
     /// 测试专用：覆盖挂载卷身份探测，验证后台重试在卷身份变化时必须取消。
     static var mountIdentityProviderForTesting: ((String) -> MountIdentity?)?
+    /// 测试专用：覆盖 performUmount 调用的外部命令，避免隔离测试触碰真实挂载。
+    static var umountExecutableOverrideForTesting: String?
+    static var diskutilExecutableOverrideForTesting: String?
 
     private struct UnmountRetryPlan {
         let token: UUID
@@ -473,6 +491,9 @@ final class ServerMount: ObservableObject, Identifiable {
     func toggleMount() {
         queue.async { [weak self] in
             guard let self = self else { return }
+            // 显式卸载/挂载：清除 exhausted 标记，确保用户手动操作失败后仍有后台重试机会。
+            Self.invalidateUnmountRetry(for: self.mountPoint, reason: "手动切换挂载状态",
+                                        log: { [weak self] msg in self?.appendLog(msg) })
             if self.isVolumeMounted() {
                 self.performUmount()
                 self.publish {
@@ -714,8 +735,28 @@ final class ServerMount: ObservableObject, Identifiable {
                     return true
                 }
                 appendLog("挂载点在宽限期后仍不可读，准备强制卸载")
-                if !performUmount(cancelIfReadable: true) {
-                    let msg = L("SMB 卸载超时：已转后台重试，请检查 NAS 网络与响应")
+                let unmountResult = performUmount(cancelIfReadable: true)
+                switch unmountResult.outcome {
+                case .cancelledHealthy:
+                    // 卸载前卷已恢复可读/挂载变化：按健康挂载处理，不得继续卸载或误报失败
+                    Self.invalidateUnmountRetry(for: mountPoint, reason: "挂载已恢复可读",
+                                                log: { [weak self] msg in self?.appendLog(msg) })
+                    ensureDesktopAliasIfNeeded()
+                    return true
+                case .unmounted:
+                    break
+                case .failed:
+                    let msg: String
+                    switch unmountResult.retryResult {
+                    case .scheduled?:
+                        msg = L("SMB 卸载超时：已转后台重试，请检查 NAS 网络与响应")
+                    case .skippedExisting?:
+                        msg = L("SMB 卸载未完成：已有后台重试在进行，请稍后重试")
+                    case .skippedExhausted?:
+                        msg = L("SMB 卸载未完成：同一挂载已执行完有界重试，请检查 NAS 连接并手动重新卸载/重连")
+                    case .skippedInvalidated?, nil:
+                        msg = L("SMB 卸载失败：无法确认挂载卷身份或已取消后台重试，请检查 NAS 连接")
+                    }
                     mountFailureMessage = msg
                     publish { self.message = msg }
                     return false
@@ -943,52 +984,84 @@ final class ServerMount: ObservableObject, Identifiable {
         return n.isEmpty ? slug : n
     }
 
+    private struct PerformUmountResult {
+        let outcome: ForceUnmountOutcome
+        let retryResult: UnmountRetryScheduleResult?
+    }
+
     @discardableResult
-    private func performUmount(cancelIfReadable: Bool = false) -> Bool {
+    private func performUmount(cancelIfReadable: Bool = false) -> PerformUmountResult {
         guard isVolumeMounted() else {
             // umount 失败或挂载点已消失时，仍清掉可能残留的桌面软链与子目录软链
             Self.invalidateUnmountRetry(for: mountPoint, reason: "挂载点已不存在",
                                         log: { [weak self] msg in self?.appendLog(msg) })
             removeDesktopAlias()
             removeSMBSubAlias()
-            return true
+            return PerformUmountResult(outcome: .unmounted, retryResult: nil)
         }
-        let ok: Bool
+        var outcome: ForceUnmountOutcome
+        var retryResult: UnmountRetryScheduleResult?
         if let hook = Self.forceUnmountHookForTesting {
-            ok = hook(mountPoint)
+            outcome = hook(mountPoint) ? .unmounted : .failed
+            // 测试钩子仅模拟前景尝试失败；保持既有“已转后台”提示语义（不实际启动重试）。
+            if outcome == .failed { retryResult = .scheduled }
         } else {
             let cancelIf: (() -> Bool)? = cancelIfReadable ? { [weak self] in
                 guard let self = self else { return true }
                 return self.isVolumeMounted() && self.isMountReadable()
             } : nil
-            ok = Self.forceUnmount(path: mountPoint,
-                                   log: { [weak self] msg in self?.appendLog(msg) },
-                                   isSMB: isSMB,
-                                   cancelIf: cancelIf)
+            outcome = Self.forceUnmount(
+                path: mountPoint,
+                umountExecutable: Self.umountExecutableOverrideForTesting ?? "/sbin/umount",
+                diskutilExecutable: Self.diskutilExecutableOverrideForTesting ?? "/usr/sbin/diskutil",
+                isMounted: { [weak self] _ in self?.isVolumeMounted() ?? false },
+                log: { [weak self] msg in self?.appendLog(msg) },
+                isSMB: isSMB,
+                cancelIf: cancelIf,
+                onRetryScheduleResult: { retryResult = $0 }
+            )
         }
-        if ok {
+        switch outcome {
+        case .unmounted:
             Self.invalidateUnmountRetry(for: mountPoint, reason: "卸载成功",
                                         log: { [weak self] msg in self?.appendLog(msg) })
-        }
-        removeSMBSubAlias()
-        removeDesktopAlias()
-        if ok {
+            removeSMBSubAlias()
+            removeDesktopAlias()
             appendLog("已卸载 \(mountPoint)")
-        } else {
-            appendLog(isSMB ? "卸载未完成 \(mountPoint)：已转后台有界重试，请检查 NAS 网络与响应"
-                            : "卸载未完成 \(mountPoint)：已转后台有界重试，请稍后重试")
+        case .cancelledHealthy:
+            // 卷已恢复健康或挂载身份变化：禁止清理桌面/子目录软链，不记录已卸载或失败卸载。
+            appendLog("卸载已取消 \(mountPoint)：卷已恢复可读/健康或挂载身份已变化，保留桌面软链")
+        case .failed:
+            removeSMBSubAlias()
+            removeDesktopAlias()
+            switch retryResult {
+            case .scheduled?:
+                appendLog(isSMB ? "卸载未完成 \(mountPoint)：已转后台有界重试，请检查 NAS 网络与响应"
+                                : "卸载未完成 \(mountPoint)：已转后台有界重试，请稍后重试")
+            case .skippedExisting?:
+                appendLog("卸载未完成 \(mountPoint)：已有后台卸载重试在进行，未重复调度")
+            case .skippedExhausted?:
+                appendLog("卸载未完成 \(mountPoint)：同一挂载已执行完有界重试，未再排队（可手动重新卸载/重连）")
+            case .skippedInvalidated?:
+                appendLog("卸载未完成 \(mountPoint)：卸载已失效，未启动后台重试")
+            case nil:
+                appendLog("卸载未完成 \(mountPoint)：未启动后台重试（详见上方日志）")
+            }
         }
-        return ok
+        return PerformUmountResult(outcome: outcome, retryResult: retryResult)
     }
 
     private enum UnmountAttemptOutcome {
         case unmounted
         case timedOut
         case failed
+        case cancelled(String)
     }
 
     /// 单次有界强制卸载尝试：umount 超时立即终止回收并返回（不再同步叠加 diskutil 阻塞）；
     /// 仅 umount 正常失败且仍挂载时才尝试 diskutil unmount force。
+    /// 每次启动外部命令（umount 与 diskutil）前都在路径锁内调用 validate 重新校验；
+    /// 返回非 nil 取消原因时立即返回 .cancelled，绝不启动后续子进程。
     private static func performUnmountAttempt(
         path: String,
         umountExecutable: String,
@@ -996,15 +1069,18 @@ final class ServerMount: ObservableObject, Identifiable {
         umountTimeout: TimeInterval,
         diskutilTimeout: TimeInterval,
         isMounted: (String) -> Bool,
+        validate: () -> String?,
         log: (String) -> Void
     ) -> UnmountAttemptOutcome {
         guard isMounted(path) else { return .unmounted }
+        if let reason = validate() { return .cancelled(reason) }
         let r = BoundedProcess.run(executable: umountExecutable, arguments: [path], timeout: umountTimeout)
         if r.timedOut {
             log("umount 超时（\(Int(umountTimeout)) 秒）：已终止并回收子进程 \(path)")
         }
         if !isMounted(path) { return .unmounted }
         if r.timedOut { return .timedOut }
+        if let reason = validate() { return .cancelled(reason) }
         let d = BoundedProcess.run(executable: diskutilExecutable,
                                    arguments: ["unmount", "force", path],
                                    timeout: diskutilTimeout)
@@ -1016,8 +1092,8 @@ final class ServerMount: ObservableObject, Identifiable {
     }
 
     /// 有界强制卸载：前景尝试超时/失败时，转入后台固定次数有界重试并上报可操作错误。
-    /// 返回 true 表示已确认卸载；false 表示卸载未完成（后台仍可能有界重试）。
     /// 同一路径卸载操作由 unmountPathLock 串行化，避免前景与后台并发 umount / diskutil。
+    /// 返回 .unmounted / .cancelledHealthy（卷恢复健康或挂载身份变化，需保留桌面软链）/ .failed。
     @discardableResult
     static func forceUnmount(
         path: String,
@@ -1030,35 +1106,104 @@ final class ServerMount: ObservableObject, Identifiable {
         isMounted: @escaping (String) -> Bool = { ServerMount.isPathMounted($0) },
         log: @escaping (String) -> Void = { _ in },
         isSMB: Bool = true,
-        cancelIf: (() -> Bool)? = nil
-    ) -> Bool {
-        if let hook = forceUnmountHookForTesting { return hook(path) }
+        cancelIf: (() -> Bool)? = nil,
+        onRetryScheduleResult: ((UnmountRetryScheduleResult) -> Void)? = nil
+    ) -> ForceUnmountOutcome {
+        if let hook = forceUnmountHookForTesting {
+            return hook(path) ? .unmounted : .failed
+        }
         let lock = unmountPathLock(for: path)
         lock.lock()
-        let outcome = performUnmountAttempt(
+        // P2-3: 在路径锁内、首次 attempt 前采样并保存目标卷身份；后续仅在仍为同一卷时调度后台重试。
+        let targetIdentity = currentMountIdentity(path)
+        let attemptGeneration = currentUnmountGeneration(for: path)
+        let validate: () -> String? = {
+            if cancelIf?() == true {
+                return isSMB
+                    ? "SMB 前景卸载已取消：\(path) 已恢复可读/健康，不再需要卸载"
+                    : "前景卸载已取消：\(path) 已恢复可读/健康，不再需要卸载"
+            }
+            guard currentUnmountGeneration(for: path) == attemptGeneration else {
+                return isSMB
+                    ? "SMB 前景卸载已取消：\(path) 卸载已失效"
+                    : "前景卸载已取消：\(path) 卸载已失效"
+            }
+            guard isMounted(path) else {
+                return isSMB
+                    ? "SMB 前景卸载已取消：\(path) 已不再挂载"
+                    : "前景卸载已取消：\(path) 已不再挂载"
+            }
+            if let targetIdentity = targetIdentity {
+                guard let current = currentMountIdentity(path), current == targetIdentity else {
+                    return isSMB
+                        ? "SMB 前景卸载已取消：\(path) 挂载身份已变化（可能已重新挂载或换成其它卷）"
+                        : "前景卸载已取消：\(path) 挂载身份已变化（可能已重新挂载或换成其它卷）"
+                }
+            }
+            return nil
+        }
+        let attempt = performUnmountAttempt(
             path: path,
             umountExecutable: umountExecutable,
             diskutilExecutable: diskutilExecutable,
             umountTimeout: umountTimeout,
             diskutilTimeout: diskutilTimeout,
             isMounted: isMounted,
+            validate: validate,
             log: log
         )
-        lock.unlock()
-        if outcome == .unmounted {
+        switch attempt {
+        case .unmounted:
+            lock.unlock()
             invalidateUnmountRetry(for: path, reason: "卸载成功", log: log)
-            return true
-        }
-        if backgroundRetries > 0 {
-            guard let identity = currentMountIdentity(path) else {
-                log(isSMB ? "SMB 无法确认挂载卷身份：已取消后台卸载重试 \(path)"
-                          : "无法确认挂载卷身份：已取消后台卸载重试 \(path)")
-                return false
+            return .unmounted
+        case .cancelled(let reason):
+            lock.unlock()
+            invalidateUnmountRetry(for: path, reason: "前景卸载已取消", log: log)
+            log(reason)
+            return .cancelledHealthy
+        case .timedOut, .failed:
+            // 关闭“最后一个子进程执行期间被 invalidate”的窗口：即使 attempt 已结束失败，
+            // 只要取消序号已变化，前景也不得再调度新的后台重试链。
+            if currentUnmountGeneration(for: path) != attemptGeneration {
+                lock.unlock()
+                invalidateUnmountRetry(for: path, reason: "前景卸载已取消", log: log)
+                log(isSMB ? "SMB 前景卸载已取消：\(path) 卸载已失效（挂载状态已变化）"
+                          : "前景卸载已取消：\(path) 卸载已失效（挂载状态已变化）")
+                return .cancelledHealthy
             }
-            log(isSMB ? "SMB 卸载超时：已转后台有界重试（最多 \(backgroundRetries) 次），请检查 NAS 网络与响应"
-                      : "卸载超时：已转后台有界重试（最多 \(backgroundRetries) 次），请稍后重试")
-            scheduleUnmountRetry(
+            if backgroundRetries <= 0 {
+                lock.unlock()
+                log(isSMB ? "SMB 卸载失败或超时：\(path) 仍被占用，请退出占用程序并检查 NAS 网络后重试"
+                          : "卸载失败或超时：\(path) 仍被占用，请退出占用程序后重试")
+                return .failed
+            }
+            // 仍在路径锁内确认目标卷身份未变化；nil / 已变化 / 已不再挂载均不调度后台重试。
+            var scheduleIdentity: MountIdentity?
+            var skipReason: String?
+            if let targetIdentity = targetIdentity {
+                let current = currentMountIdentity(path)
+                if current == targetIdentity && isMounted(path) {
+                    scheduleIdentity = targetIdentity
+                } else {
+                    skipReason = isSMB
+                        ? "SMB 挂载卷身份已变化或无法确认：已取消后台卸载重试 \(path)"
+                        : "挂载卷身份已变化或无法确认：已取消后台卸载重试 \(path)"
+                }
+            } else {
+                skipReason = isSMB
+                    ? "SMB 无法确认挂载卷身份：已取消后台卸载重试 \(path)"
+                    : "无法确认挂载卷身份：已取消后台卸载重试 \(path)"
+            }
+            lock.unlock()
+            guard let identity = scheduleIdentity else {
+                log(skipReason ?? (isSMB ? "SMB 无法确认挂载卷身份：已取消后台卸载重试 \(path)"
+                                          : "无法确认挂载卷身份：已取消后台卸载重试 \(path)"))
+                return .failed
+            }
+            let scheduleResult = scheduleUnmountRetry(
                 path: path,
+                expectedGeneration: attemptGeneration,
                 remaining: backgroundRetries,
                 delay: retryDelay,
                 identity: identity,
@@ -1071,11 +1216,25 @@ final class ServerMount: ObservableObject, Identifiable {
                 isMounted: isMounted,
                 log: log
             )
-        } else {
-            log(isSMB ? "SMB 卸载失败或超时：\(path) 仍被占用，请退出占用程序并检查 NAS 网络后重试"
-                      : "卸载失败或超时：\(path) 仍被占用，请退出占用程序后重试")
+            onRetryScheduleResult?(scheduleResult)
+            switch scheduleResult {
+            case .scheduled:
+                log(isSMB ? "SMB 卸载超时：已转后台有界重试（最多 \(backgroundRetries) 次），请检查 NAS 网络与响应"
+                          : "卸载超时：已转后台有界重试（最多 \(backgroundRetries) 次），请稍后重试")
+            case .skippedExisting:
+                log(isSMB ? "SMB 卸载未完成：\(path) 已有后台卸载重试在进行，未重复调度"
+                          : "卸载未完成：\(path) 已有后台卸载重试在进行，未重复调度")
+            case .skippedExhausted:
+                log(isSMB ? "SMB 卸载未完成：同一挂载 \(path) 已执行完有界重试，不再重复调度（手动重新卸载/重连可再次尝试）"
+                          : "卸载未完成：同一挂载 \(path) 已执行完有界重试，不再重复调度（手动重新卸载/重连可再次尝试）")
+            case .skippedInvalidated:
+                invalidateUnmountRetry(for: path, reason: "前景卸载已取消", log: log)
+                log(isSMB ? "SMB 前景卸载已取消：\(path) 卸载已失效（挂载状态已变化）"
+                          : "前景卸载已取消：\(path) 卸载已失效（挂载状态已变化）")
+                return .cancelledHealthy
+            }
+            return .failed
         }
-        return false
     }
 
     /// 每路径一张卸载串行锁（懒创建）。
@@ -1114,13 +1273,37 @@ final class ServerMount: ObservableObject, Identifiable {
         }
     }
 
-    /// 使该路径旧的后台重试链失效：递增 generation、移除已排计划（待执行 asyncAfter 成 no-op）。
+    /// 取消序号（路径锁 → retry 锁顺序内读取）：在每路径锁内用于前景 attempt 的命令前校验。
+    private static func currentUnmountGeneration(for path: String) -> Int {
+        unmountRetryLock.lock()
+        defer { unmountRetryLock.unlock() }
+        return unmountRetryGeneration[path, default: 0]
+    }
+
+    /// 测试专用：读取当前取消序号，验证 invalidate 在等待进行中 attempt 前已原子生效。
+    static func unmountRetryGenerationForTesting(_ path: String) -> Int {
+        currentUnmountGeneration(for: path)
+    }
+
+    /// 测试专用：查询该路径当前是否存在已排队的后台卸载重试计划。
+    static func hasScheduledUnmountRetryForTesting(_ path: String) -> Bool {
+        unmountRetryLock.lock()
+        defer { unmountRetryLock.unlock() }
+        return unmountRetryScheduled[path] != nil
+    }
+
+    /// 使该路径旧的后台重试链失效：先在 retry 锁内递增 generation / 移除计划 / 清耗尽标记，
+    /// 让持路径锁的进行中 attempt 在下一次子进程校验时必然失败；再获取同一路径锁等待其退出临界区，
+    /// 保证返回后不再有旧 attempt 启动新子进程。锁顺序始终为 path lock → retry lock（无反转/重入）。
     static func invalidateUnmountRetry(for path: String, reason: String, log: ((String) -> Void)? = nil) {
         unmountRetryLock.lock()
         unmountRetryGeneration[path, default: 0] += 1
         let hadPlan = unmountRetryScheduled.removeValue(forKey: path) != nil
         unmountRetryExhausted.removeValue(forKey: path)
         unmountRetryLock.unlock()
+        let lock = unmountPathLock(for: path)
+        lock.lock()
+        lock.unlock()
         if hadPlan { log?("已取消 \(path) 的后台卸载重试：\(reason)") }
     }
 
@@ -1138,11 +1321,12 @@ final class ServerMount: ObservableObject, Identifiable {
     private static func cancelUnmountRetryPlan(path: String, token: UUID,
                                                log: (String) -> Void, message: String) {
         unmountRetryLock.lock()
-        if let plan = unmountRetryScheduled[path], plan.token == token {
+        let owned = unmountRetryScheduled[path]?.token == token
+        if owned {
             unmountRetryScheduled.removeValue(forKey: path)
         }
         unmountRetryLock.unlock()
-        log(message)
+        if owned { log(message) }
     }
 
     private static func finishUnmountRetry(path: String, token: UUID, identity: MountIdentity,
@@ -1160,8 +1344,10 @@ final class ServerMount: ObservableObject, Identifiable {
 
     /// 后台有界重试：同一路径只允许一条重试链，最多 remaining 次，不无限重试/不阻塞调用队列。
     /// 同一卷身份耗尽一次链后不再重复调度（tick 周期性调用也不会无限重排）。
+    /// 返回真实调度结果，调用方据此记录一致文案（不先报“已转后台”再报“不再重复调度”）。
     private static func scheduleUnmountRetry(
         path: String,
+        expectedGeneration: Int,
         remaining: Int,
         delay: TimeInterval,
         identity: MountIdentity,
@@ -1173,21 +1359,23 @@ final class ServerMount: ObservableObject, Identifiable {
         isSMB: Bool,
         isMounted: @escaping (String) -> Bool,
         log: @escaping (String) -> Void
-    ) {
+    ) -> UnmountRetryScheduleResult {
         let token = UUID()
         unmountRetryLock.lock()
+        guard unmountRetryGeneration[path, default: 0] == expectedGeneration else {
+            unmountRetryLock.unlock()
+            return .skippedInvalidated
+        }
+        if unmountRetryScheduled[path] != nil {
+            unmountRetryLock.unlock()
+            return .skippedExisting
+        }
         if let exhausted = unmountRetryExhausted[path], exhausted == identity {
             unmountRetryLock.unlock()
-            log(isSMB ? "SMB 后台卸载重试：同一挂载 \(path) 已执行完有界重试，不再重复调度"
-                      : "后台卸载重试：同一挂载 \(path) 已执行完有界重试，不再重复调度")
-            return
+            return .skippedExhausted
         }
         if unmountRetryExhausted[path] != nil {
             unmountRetryExhausted.removeValue(forKey: path)
-        }
-        guard unmountRetryScheduled[path] == nil else {
-            unmountRetryLock.unlock()
-            return
         }
         let generation = unmountRetryGeneration[path, default: 0]
         unmountRetryScheduled[path] = UnmountRetryPlan(
@@ -1210,6 +1398,7 @@ final class ServerMount: ObservableObject, Identifiable {
             isMounted: isMounted,
             log: log
         )
+        return .scheduled
     }
 
     private static func runUnmountRetryStep(
@@ -1235,24 +1424,21 @@ final class ServerMount: ObservableObject, Identifiable {
             lock.lock()
             defer { lock.unlock() }
             guard isUnmountRetryPlanValid(path: path, token: token, generation: generation) else { return }
-            if !isMounted(path) {
-                finishUnmountRetry(path: path, token: token, identity: identity, succeeded: true,
-                                   log: log, message: "\(prefix)：挂载点已卸载 \(path)")
-                return
-            }
-            guard let current = currentMountIdentity(path), current == identity else {
-                cancelUnmountRetryPlan(
-                    path: path, token: token, log: log,
-                    message: "\(prefix)已取消：\(path) 挂载身份已变化（可能已重新挂载或换成其它卷），不执行旧卸载"
-                )
-                return
-            }
-            if cancelIf?() == true {
-                cancelUnmountRetryPlan(
-                    path: path, token: token, log: log,
-                    message: "\(prefix)已取消：\(path) 已恢复可读/健康，不再需要卸载"
-                )
-                return
+            // 每次启动 umount / diskutil 前都重新校验：token/generation、isMounted、卷身份、cancelIf。
+            let validate: () -> String? = {
+                guard isUnmountRetryPlanValid(path: path, token: token, generation: generation) else {
+                    return "\(prefix)已取消：\(path) 的后台重试链已失效（token/generation 不匹配）"
+                }
+                guard isMounted(path) else {
+                    return "\(prefix)已取消：\(path) 已不再挂载"
+                }
+                guard let current = currentMountIdentity(path), current == identity else {
+                    return "\(prefix)已取消：\(path) 挂载身份已变化（可能已重新挂载或换成其它卷），不执行旧卸载"
+                }
+                if cancelIf?() == true {
+                    return "\(prefix)已取消：\(path) 已恢复可读/健康，不再需要卸载"
+                }
+                return nil
             }
             let outcome = performUnmountAttempt(
                 path: path,
@@ -1261,41 +1447,45 @@ final class ServerMount: ObservableObject, Identifiable {
                 umountTimeout: umountTimeout,
                 diskutilTimeout: diskutilTimeout,
                 isMounted: isMounted,
+                validate: validate,
                 log: log
             )
-            if outcome == .unmounted || !isMounted(path) {
+            switch outcome {
+            case .unmounted:
                 finishUnmountRetry(path: path, token: token, identity: identity, succeeded: true,
                                    log: log, message: "\(prefix)卸载成功 \(path)")
-                return
-            }
-            if remaining > 1 {
-                runUnmountRetryStep(
-                    path: path,
-                    token: token,
-                    generation: generation,
-                    identity: identity,
-                    cancelIf: cancelIf,
-                    remaining: remaining - 1,
-                    delay: delay,
-                    umountExecutable: umountExecutable,
-                    diskutilExecutable: diskutilExecutable,
-                    umountTimeout: umountTimeout,
-                    diskutilTimeout: diskutilTimeout,
-                    isSMB: isSMB,
-                    isMounted: isMounted,
-                    log: log
-                )
-            } else {
-                finishUnmountRetry(
-                    path: path,
-                    token: token,
-                    identity: identity,
-                    succeeded: false,
-                    log: log,
-                    message: isSMB
-                        ? "SMB 卸载后台重试仍失败：挂载点 \(path) 仍被占用，请检查 NAS 连接并在访达中退出占用程序"
-                        : "卸载后台重试仍失败：挂载点 \(path) 仍被占用，请退出占用程序后重试"
-                )
+            case .cancelled(let reason):
+                cancelUnmountRetryPlan(path: path, token: token, log: log, message: reason)
+            case .timedOut, .failed:
+                if remaining > 1 {
+                    runUnmountRetryStep(
+                        path: path,
+                        token: token,
+                        generation: generation,
+                        identity: identity,
+                        cancelIf: cancelIf,
+                        remaining: remaining - 1,
+                        delay: delay,
+                        umountExecutable: umountExecutable,
+                        diskutilExecutable: diskutilExecutable,
+                        umountTimeout: umountTimeout,
+                        diskutilTimeout: diskutilTimeout,
+                        isSMB: isSMB,
+                        isMounted: isMounted,
+                        log: log
+                    )
+                } else {
+                    finishUnmountRetry(
+                        path: path,
+                        token: token,
+                        identity: identity,
+                        succeeded: false,
+                        log: log,
+                        message: isSMB
+                            ? "SMB 卸载后台重试仍失败：挂载点 \(path) 仍被占用，请检查 NAS 连接并在访达中退出占用程序"
+                            : "卸载后台重试仍失败：挂载点 \(path) 仍被占用，请退出占用程序后重试"
+                    )
+                }
             }
         }
     }

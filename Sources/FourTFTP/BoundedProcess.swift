@@ -9,8 +9,10 @@ struct BoundedProcessResult {
 }
 
 /// 单个子进程的退出状态缓存：
-/// 只有后台 waitUntilExit 返回后才标记 finished，之后才允许读取 terminationStatus，
+/// 后台轮询 isRunning 确认退出后才标记 finished，之后才允许读取 terminationStatus，
 /// 彻底避免进程仍运行时访问 NSConcreteTask.terminationStatus 抛异常导致 SIGABRT。
+/// 不使用 Process.waitUntilExit()：其在非主线程依赖当前线程 CFRunLoop 等待退出通知，
+/// 并发/快速退出/迟启动等待线程时可能错过唤醒而无限挂起。
 final class ProcessExitMonitor {
     private let condition = NSCondition()
     private var finished = false
@@ -43,7 +45,7 @@ final class ProcessExitMonitor {
         if let cached = cachedStatus {
             status = cached
         } else {
-            // waitUntilExit 已返回，此时读取 terminationStatus 是安全的
+            // 已确认退出，此时读取 terminationStatus 是安全的
             status = process.terminationStatus
             cachedStatus = status
         }
@@ -61,7 +63,7 @@ enum BoundedProcess {
     static let timedOutStatus: Int32 = -1
 
     /// 注册进程到全局 active 表（所有 Process 都必须经过这里）；退出后自动注销，避免陈旧 PID 复用误杀。
-    /// 重复注册同一 Process 幂等复用同一个退出监视器，避免重复 waitUntilExit。
+    /// 重复注册同一 Process 幂等复用同一个退出监视器，避免重复启动退出监视。
     @discardableResult
     static func register(_ p: Process) -> ProcessExitMonitor {
         let pid = p.processIdentifier
@@ -76,7 +78,11 @@ enum BoundedProcess {
         monitors[pid] = monitor
         lock.unlock()
         DispatchQueue.global(qos: .utility).async {
-            p.waitUntilExit()
+            // 不调用 waitUntilExit()：其内部 CFRunLoop 等待在并发/快速退出时可能错过唤醒无限挂起。
+            // 有界短轮询 isRunning；确认退出后 markFinished，waitStatus 才读取 terminationStatus。
+            while p.isRunning {
+                usleep(2_000)
+            }
             monitor.markFinished()
             lock.lock()
             if active[pid] === p { active.removeValue(forKey: pid) }
@@ -107,7 +113,7 @@ enum BoundedProcess {
         }
     }
 
-    /// 统一的两级终止与回收：SIGTERM → SIGKILL → waitUntilExit（有界）
+    /// 统一的两级终止与回收：SIGTERM → SIGKILL → 有界等待退出
     /// 返回确认退出后的退出码；若 killGrace 内仍未确认退出则返回 nil，
     /// 调用方不得在此时读取 terminationStatus。
     @discardableResult
@@ -117,7 +123,7 @@ enum BoundedProcess {
                                          killGrace: TimeInterval) -> Int32? {
         if let status = monitor.waitStatus(timeout: 0) { return status }
         guard p.isRunning else {
-            // 进程已退出但后台 waitUntilExit 尚未标记：有界等待状态刷新
+            // 进程已退出但后台监视尚未标记：有界等待状态刷新
             return monitor.waitStatus(timeout: killGrace)
         }
         let pid = p.processIdentifier

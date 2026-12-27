@@ -1500,7 +1500,7 @@ check(!boundedSrc.contains("status: p.terminationStatus, timedOut: true"),
 check(boundedSrc.contains("reapStatus ?? timedOutStatus") && boundedSrc.contains("ProcessExitMonitor"),
       "T4e 超时仅在确认退出后取退出码，否则返回哨兵状态")
 check(boundedSrc.contains("return monitor.waitStatus(timeout: killGrace)"),
-      "T4e 终止回收最后阶段有界等待 waitUntilExit")
+      "T4e 终止回收最后阶段有界等待进程退出")
 check(smbMountSrc.contains("scheduleUnmountRetry(") && smbMountSrc.contains("unmountRetryScheduled"),
       "T4e forceUnmount 超时转后台有界重试并去重")
 check(smbMountSrc.contains("SMB 卸载超时：已转后台重试，请检查 NAS 网络与响应"),
@@ -1633,7 +1633,7 @@ let t4eFgResult = ServerMount.forceUnmount(
     log: { t4eFgLogs.append($0) }
 )
 let t4eFgElapsed = Date().timeIntervalSince(t4eFgStart)
-check(!t4eFgResult, "T4e forceUnmount umount 超时返回未卸载")
+check(t4eFgResult == .failed, "T4e forceUnmount umount 超时返回失败")
 check(t4eFgElapsed >= 1.0 && t4eFgElapsed < 3.5, "T4e forceUnmount umount 超时有界（\(String(format: "%.2f", t4eFgElapsed))s）")
 check(t4eFgLogs.contains(where: { $0.contains("umount 超时") }),
       "T4e forceUnmount 超时记录可操作日志")
@@ -1676,7 +1676,7 @@ let t4eBgResult = ServerMount.forceUnmount(
     isMounted: { _ in FileManager.default.fileExists(atPath: t4eBgMarker.path) },
     log: { t4eBgLogs.append($0) }
 )
-check(!t4eBgResult, "T4e umount 超时首次返回未卸载并转后台重试")
+check(t4eBgResult == .failed, "T4e umount 超时首次返回失败并转后台重试")
 let t4eBgRecovered = t4eWait(timeout: 8.0) {
     !FileManager.default.fileExists(atPath: t4eBgMarker.path)
 }
@@ -1815,7 +1815,7 @@ check(smbMountSrc.contains("SMB 新挂载成功") && smbMountSrc.contains("WebDA
       smbMountSrc.contains("挂载健康可读") && smbMountSrc.contains("挂载已恢复可读"),
       "T4h P1-1 挂载成功/卸载成功/恢复健康/apply/shutdown/stop 使旧重试链失效")
 check(smbMountSrc.contains("unmountPathLock(for path: String)") &&
-      smbMountSrc.contains("lock.lock()\n        let outcome = performUnmountAttempt("),
+      smbMountSrc.contains("let lock = unmountPathLock(for: path)\n        lock.lock()"),
       "T4h P1-1 每路径卸载串行锁避免前景/后台并发 umount/diskutil")
 check(smbMountSrc.contains("performUmount(cancelIfReadable: true)"),
       "T4h P1-1 SMB 不可读强制卸载附带恢复可读取消检测")
@@ -1879,7 +1879,7 @@ let t4hIdResult = ServerMount.forceUnmount(
     log: { t4hIdLogs.append($0) },
     isSMB: true
 )
-check(!t4hIdResult, "T4h P1-1 身份变化用例：前景卸载失败并转后台重试")
+check(t4hIdResult == .failed, "T4h P1-1 身份变化用例：前景卸载失败并转后台重试")
 t4hIdentityBox.set(t4hIdB)
 let t4hIdCancelled = t4eWait(timeout: 2.5) { t4hIdLogs.contains("挂载身份已变化") }
 check(t4hIdCancelled, "T4h P1-1 后台重试发现卷身份变化（新卷/换 WebDAV）即取消并记日志")
@@ -1911,7 +1911,7 @@ let t4hRecResult = ServerMount.forceUnmount(
     isSMB: true,
     cancelIf: { t4hRecoveredFlag.get() }
 )
-check(!t4hRecResult, "T4h P1-1 恢复可读用例：前景卸载失败并转后台重试")
+check(t4hRecResult == .failed, "T4h P1-1 恢复可读用例：前景卸载失败并转后台重试")
 t4hRecoveredFlag.set(true)
 let t4hRecCancelled = t4eWait(timeout: 2.5) { t4hRecLogs.contains("已恢复可读/健康，不再需要卸载") }
 check(t4hRecCancelled, "T4h P1-1 后台重试前卷恢复可读即取消并记日志")
@@ -1941,7 +1941,7 @@ let t4hInvResult = ServerMount.forceUnmount(
     log: { t4hInvLogs.append($0) },
     isSMB: true
 )
-check(!t4hInvResult, "T4h P1-1 失效用例：前景卸载失败并转后台重试")
+check(t4hInvResult == .failed, "T4h P1-1 失效用例：前景卸载失败并转后台重试")
 let t4hInvCancelLogs = T4eLogBox()
 ServerMount.invalidateUnmountRetry(for: t4hInvDir.path, reason: "新挂载成功",
                                    log: { t4hInvCancelLogs.append($0) })
@@ -1974,7 +1974,7 @@ let t4hExResult1 = ServerMount.forceUnmount(
     log: { t4hExLogs.append($0) },
     isSMB: true
 )
-check(!t4hExResult1, "T4h 有界耗尽用例：首次前景卸载失败并调度后台一次")
+check(t4hExResult1 == .failed, "T4h 有界耗尽用例：首次前景卸载失败并调度后台一次")
 let t4hExhaustedLogged = t4eWait(timeout: 5.0) { t4hExLogs.contains("SMB 卸载后台重试仍失败") }
 check(t4hExhaustedLogged, "T4h 后台有界重试耗尽后记录仍失败")
 checkEqual((try? String(contentsOf: t4hExCount, encoding: .utf8)) ?? "", "2\n",
@@ -1991,7 +1991,7 @@ let t4hExResult2 = ServerMount.forceUnmount(
     log: { t4hExLogs.append($0) },
     isSMB: true
 )
-check(!t4hExResult2, "T4h tick 再次卸载失败返回未卸载")
+check(t4hExResult2 == .failed, "T4h tick 再次卸载失败返回未卸载")
 check(t4hExLogs.contains("不再重复调度"),
       "T4h P1-1 同一卷身份耗尽有界重试后 tick 不得无限重排")
 _ = t4eWait(timeout: 1.5) { false }
@@ -2014,7 +2014,7 @@ let t4hNonSMBResult = ServerMount.forceUnmount(
     log: { t4hNonSMBLogs.append($0) },
     isSMB: false
 )
-check(!t4hNonSMBResult, "T4h P2-7 非 SMB 卸载失败有界返回")
+check(t4hNonSMBResult == .failed, "T4h P2-7 非 SMB 卸载失败有界返回")
 let t4hNonSMBText = t4hNonSMBLogs.snapshot().joined(separator: "\n")
 check(t4hNonSMBText.contains("卸载失败或超时") &&
       !t4hNonSMBText.contains("SMB") && !t4hNonSMBText.contains("NAS"),
@@ -2064,6 +2064,681 @@ check(t4hApplyDone && (try? FileManager.default.destinationOfSymbolicLink(atPath
       "T4h P2-1 apply 改名清理旧桌面软链走隔离 desktopRoot")
 ServerMount.desktopRootOverrideForTesting = t4hOrigDesktopRoot
 ServerMount.mountsRootOverrideForTesting = t4hOrigMountsRoot
+
+// MARK: - 19. T4i：每个子进程前校验 / 前景 cancelIf / 取消次序 / P2-3 身份采样 / P2-4 调度结果文案
+
+check(smbMountSrc.contains("validate: () -> String?") &&
+      smbMountSrc.contains("if let reason = validate() { return .cancelled(reason) }"),
+      "T4i P1-1 performUnmountAttempt 在 umount 与 diskutil 前均校验并可取消")
+check(smbMountSrc.contains("case .cancelled(let reason)") &&
+      smbMountSrc.contains("case cancelledHealthy") &&
+      smbMountSrc.contains("return .cancelledHealthy"),
+      "T4i P1-1 前景取消结果区分 cancelledHealthy 且保留桌面软链")
+check(smbMountSrc.contains("let targetIdentity = currentMountIdentity(path)") &&
+      smbMountSrc.contains("if let targetIdentity = targetIdentity {\n                let current = currentMountIdentity(path)"),
+      "T4i P2-3 路径锁内采样目标卷身份并在失败时确认仍为同一卷")
+check(smbMountSrc.contains("-> UnmountRetryScheduleResult") &&
+      smbMountSrc.contains("case .skippedExisting") && smbMountSrc.contains("case .skippedExhausted"),
+      "T4i P2-4 scheduleUnmountRetry 返回真实调度结果并区分文案")
+check(smbMountSrc.contains("expectedGeneration: Int") &&
+      smbMountSrc.contains("case .skippedInvalidated:") &&
+      smbMountSrc.contains("currentUnmountGeneration(for: path) != attemptGeneration"),
+      "T4i P1-1 foreground invalidate 与调度竞态被 generation 校验关闭")
+check(!boundedSrc.contains("p.waitUntilExit()") && boundedSrc.contains("while p.isRunning"),
+      "T4i 支撑修复：进程退出监视改用 isRunning 有界轮询，避免 waitUntilExit CFRunLoop 偶发挂起")
+let t4iToggleSlice: String = {
+    guard let start = smbMountSrc.range(of: "func toggleMount()"),
+          let end = smbMountSrc.range(of: "func openVolume()") else { return "" }
+    return String(smbMountSrc[start.lowerBound..<end.lowerBound])
+}()
+check(t4iToggleSlice.contains("invalidateUnmountRetry(for: self.mountPoint"),
+      "T4i P2-4 显式 toggleMount 清除 exhausted 标记")
+
+let t4iBase = tmpRoot.appendingPathComponent("t4i", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4iBase, withIntermediateDirectories: true)
+
+func t4iWriteRecorder(_ url: URL, logFile: URL) -> Bool {
+    let content = "#!/bin/sh\necho called >> \(t4eShQuote(logFile.path))\nexit 1\n"
+    return t4eWriteScript(url, content)
+}
+func t4iLineCount(_ url: URL) -> Int {
+    guard let text = try? String(contentsOf: url, encoding: .utf8) else { return 0 }
+    return text.split(separator: "\n").filter { !$0.isEmpty }.count
+}
+func t4iText(_ url: URL) -> String {
+    (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+}
+func t4iWriteCountingFailUmount(_ url: URL, count: URL) -> Bool {
+    let content = """
+#!/bin/sh
+c=$(cat \(t4eShQuote(count.path)) 2>/dev/null || echo 0)
+c=$((c + 1))
+echo "$c" > \(t4eShQuote(count.path))
+exit 1
+"""
+    return t4eWriteScript(url, content)
+}
+func t4iWriteGateUmount(_ url: URL, count: URL, started: URL, gate: URL) -> Bool {
+    let content = """
+#!/bin/sh
+c=$(cat \(t4eShQuote(count.path)) 2>/dev/null || echo 0)
+c=$((c + 1))
+echo "$c" > \(t4eShQuote(count.path))
+if [ "$c" -eq 2 ]; then
+  : > \(t4eShQuote(started.path))
+  i=0
+  while [ ! -f \(t4eShQuote(gate.path)) ] && [ "$i" -lt 800 ]; do
+    sleep 0.01
+    i=$((i + 1))
+  done
+fi
+exit 1
+"""
+    return t4eWriteScript(url, content)
+}
+
+struct T4iGateCase {
+    let dir: URL
+    let count: URL
+    let started: URL
+    let gate: URL
+    let diskLog: URL
+    let logs: T4eLogBox
+    let result: ForceUnmountOutcome
+}
+
+func t4iMakeGateCase(_ name: String, cancelIf: (() -> Bool)? = nil) -> T4iGateCase {
+    let dir = t4iBase.appendingPathComponent(name, isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let marker = dir.appendingPathComponent("mounted")
+    try? "1".write(to: marker, atomically: true, encoding: .utf8)
+    let count = dir.appendingPathComponent("count")
+    let started = dir.appendingPathComponent("started2")
+    let gate = dir.appendingPathComponent("gate")
+    let umountScript = dir.appendingPathComponent("fake-umount-gate.sh")
+    _ = t4iWriteGateUmount(umountScript, count: count, started: started, gate: gate)
+    let diskLog = dir.appendingPathComponent("diskutil.log")
+    let diskScript = dir.appendingPathComponent("fake-diskutil.sh")
+    _ = t4iWriteRecorder(diskScript, logFile: diskLog)
+    let logs = T4eLogBox()
+    let result = ServerMount.forceUnmount(
+        path: dir.path,
+        umountExecutable: umountScript.path,
+        diskutilExecutable: diskScript.path,
+        umountTimeout: 8.0,
+        diskutilTimeout: 8.0,
+        backgroundRetries: 1,
+        retryDelay: 0.05,
+        isMounted: { _ in FileManager.default.fileExists(atPath: marker.path) },
+        log: { logs.append($0) },
+        isSMB: true,
+        cancelIf: cancelIf
+    )
+    return T4iGateCase(dir: dir, count: count, started: started, gate: gate,
+                       diskLog: diskLog, logs: logs, result: result)
+}
+
+let t4iOrigIdentityProvider = ServerMount.mountIdentityProviderForTesting
+let t4iIdentityBox = T4hLockedBox<MountIdentity>(t4hIdA)
+ServerMount.mountIdentityProviderForTesting = { _ in t4iIdentityBox.get() }
+
+// 19.1 后台 umount 失败后、diskutil 启动前卷身份变化：diskutil 不得启动
+let t4iBgId = t4iMakeGateCase("bg-identity-change-after-umount")
+check(t4iBgId.result == .failed, "T4i 后台 diskutil 保护用例：前景失败并调度")
+let t4iBgIdStarted = t4eWait(timeout: 10.0) {
+    FileManager.default.fileExists(atPath: t4iBgId.started.path)
+}
+check(t4iBgIdStarted, "T4i 后台重试 umount 已启动（文件屏障就绪）")
+t4iIdentityBox.set(t4hIdB)
+FileManager.default.createFile(atPath: t4iBgId.gate.path, contents: Data())
+let t4iBgIdCancelled = t4eWait(timeout: 10.0) { t4iBgId.logs.contains("挂载身份已变化") }
+check(t4iBgIdCancelled, "T4i P1-1 后台 umount 失败后 diskutil 前卷身份变化即取消")
+checkEqual(t4iLineCount(t4iBgId.diskLog), 1,
+           "T4i P1-1 卷身份变化后后台 diskutil 未启动（仅前景 1 次）")
+checkEqual(t4iText(t4iBgId.count), "2\n",
+           "T4i P1-1 后台仅在途 umount 1 次，取消后不再启动新子进程")
+
+// 19.2 后台 umount 失败后、diskutil 启动前 cancelIf 变 true：diskutil 不得启动
+t4iIdentityBox.set(t4hIdA)
+let t4iCancelFlag = T4hLockedBox(false)
+let t4iBgCancel = t4iMakeGateCase("bg-cancelIf-after-umount", cancelIf: { t4iCancelFlag.get() })
+check(t4iBgCancel.result == .failed, "T4i 后台 cancelIf 用例：前景失败并调度")
+let t4iBgCancelStarted = t4eWait(timeout: 10.0) {
+    FileManager.default.fileExists(atPath: t4iBgCancel.started.path)
+}
+check(t4iBgCancelStarted, "T4i 后台重试 umount 已启动（cancelIf 屏障就绪）")
+t4iCancelFlag.set(true)
+FileManager.default.createFile(atPath: t4iBgCancel.gate.path, contents: Data())
+let t4iBgCancelLogged = t4eWait(timeout: 10.0) {
+    t4iBgCancel.logs.contains("已恢复可读/健康，不再需要卸载")
+}
+check(t4iBgCancelLogged, "T4i P1-1 后台 umount 失败后 diskutil 前 cancelIf 为 true 即取消")
+checkEqual(t4iLineCount(t4iBgCancel.diskLog), 1,
+           "T4i P1-1 cancelIf 为 true 后后台 diskutil 未启动（仅前景 1 次）")
+checkEqual(t4iText(t4iBgCancel.count), "2\n",
+           "T4i P1-1 cancelIf 取消后不再启动新子进程")
+
+// 19.3 后台 umount 进行中 invalidate：先原子失效，等待路径锁，返回后不再启动 diskutil
+t4iIdentityBox.set(t4hIdA)
+let t4iBgInv = t4iMakeGateCase("bg-invalidate-during-umount")
+check(t4iBgInv.result == .failed, "T4i 后台 invalidate 用例：前景失败并调度")
+let t4iBgInvStarted = t4eWait(timeout: 10.0) {
+    FileManager.default.fileExists(atPath: t4iBgInv.started.path)
+}
+check(t4iBgInvStarted, "T4i 后台重试 umount 已启动（invalidate 屏障就绪）")
+let t4iInvGenBefore = ServerMount.unmountRetryGenerationForTesting(t4iBgInv.dir.path)
+let t4iInvDone = T4hLockedBox(false)
+let t4iInvLogs = T4eLogBox()
+DispatchQueue.global(qos: .utility).async {
+    ServerMount.invalidateUnmountRetry(for: t4iBgInv.dir.path, reason: "测试新挂载成功",
+                                       log: { t4iInvLogs.append($0) })
+    t4iInvDone.set(true)
+}
+let t4iInvGenAdvanced = t4eWait(timeout: 10.0) {
+    ServerMount.unmountRetryGenerationForTesting(t4iBgInv.dir.path) != t4iInvGenBefore
+}
+check(t4iInvGenAdvanced, "T4i P1-1 invalidate 在等待路径锁前已原子递增 generation")
+check(!t4iInvDone.get(), "T4i P1-1 invalidate 正等待持路径锁的进行中 attempt 退出")
+FileManager.default.createFile(atPath: t4iBgInv.gate.path, contents: Data())
+let t4iInvReturned = t4eWait(timeout: 10.0) { t4iInvDone.get() }
+check(t4iInvReturned, "T4i P1-1 进行中 attempt 退出后 invalidate 返回")
+check(t4iInvLogs.contains("已取消"), "T4i P1-1 invalidate 记录取消日志")
+checkEqual(t4iLineCount(t4iBgInv.diskLog), 1,
+           "T4i P1-1 invalidate 后后台 diskutil 未启动（仅前景 1 次）")
+checkEqual(t4iText(t4iBgInv.count), "2\n",
+           "T4i P1-1 invalidate 返回后不再有新子进程启动")
+
+// 19.4 前景 forceUnmount(cancelIf 为 true)：不启动 umount/diskutil，结果为 cancelledHealthy
+t4iIdentityBox.set(t4hIdA)
+let t4iFgDir = t4iBase.appendingPathComponent("fg-cancelIf", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4iFgDir, withIntermediateDirectories: true)
+let t4iFgMarker = t4iFgDir.appendingPathComponent("mounted")
+try? "1".write(to: t4iFgMarker, atomically: true, encoding: .utf8)
+let t4iFgUmountLog = t4iFgDir.appendingPathComponent("umount.log")
+let t4iFgDiskLog = t4iFgDir.appendingPathComponent("diskutil.log")
+let t4iFgUmountScript = t4iFgDir.appendingPathComponent("fake-umount.sh")
+let t4iFgDiskScript = t4iFgDir.appendingPathComponent("fake-diskutil.sh")
+_ = t4iWriteRecorder(t4iFgUmountScript, logFile: t4iFgUmountLog)
+_ = t4iWriteRecorder(t4iFgDiskScript, logFile: t4iFgDiskLog)
+let t4iFgLogs = T4eLogBox()
+let t4iFgResult = ServerMount.forceUnmount(
+    path: t4iFgDir.path,
+    umountExecutable: t4iFgUmountScript.path,
+    diskutilExecutable: t4iFgDiskScript.path,
+    umountTimeout: 8.0,
+    diskutilTimeout: 8.0,
+    backgroundRetries: 1,
+    retryDelay: 0.05,
+    isMounted: { _ in FileManager.default.fileExists(atPath: t4iFgMarker.path) },
+    log: { t4iFgLogs.append($0) },
+    isSMB: true,
+    cancelIf: { true }
+)
+check(t4iFgResult == .cancelledHealthy,
+      "T4i P1-1 前景 forceUnmount cancelIf 为 true 返回 cancelledHealthy")
+check(!FileManager.default.fileExists(atPath: t4iFgUmountLog.path),
+      "T4i P1-1 前景 cancelIf 为 true 时不启动 umount")
+check(!FileManager.default.fileExists(atPath: t4iFgDiskLog.path),
+      "T4i P1-1 前景 cancelIf 为 true 时不启动 diskutil")
+check(t4iFgLogs.contains("前景卸载已取消"), "T4i P1-1 前景取消记录日志")
+_ = t4eWait(timeout: 0.2) { false }
+check(!FileManager.default.fileExists(atPath: t4iFgUmountLog.path),
+      "T4i P1-1 cancelledHealthy 不调度后台重试")
+
+// 19.5 前景 umount 失败后、diskutil 前卷身份变化：不得启动 diskutil，返回 cancelledHealthy
+let t4iFgIdDir = t4iBase.appendingPathComponent("fg-identity-before-diskutil", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4iFgIdDir, withIntermediateDirectories: true)
+let t4iFgIdMarker = t4iFgIdDir.appendingPathComponent("mounted")
+try? "1".write(to: t4iFgIdMarker, atomically: true, encoding: .utf8)
+let t4iFgIdStarted = t4iFgIdDir.appendingPathComponent("started")
+let t4iFgIdGate = t4iFgIdDir.appendingPathComponent("gate")
+let t4iFgIdScript = t4iFgIdDir.appendingPathComponent("fake-umount.sh")
+_ = t4eWriteScript(t4iFgIdScript, """
+#!/bin/sh
+: > \(t4eShQuote(t4iFgIdStarted.path))
+while [ ! -f \(t4eShQuote(t4iFgIdGate.path)) ]; do sleep 0.01; done
+exit 1
+""")
+let t4iFgIdDiskLog = t4iFgIdDir.appendingPathComponent("diskutil.log")
+let t4iFgIdDiskScript = t4iFgIdDir.appendingPathComponent("fake-diskutil.sh")
+_ = t4iWriteRecorder(t4iFgIdDiskScript, logFile: t4iFgIdDiskLog)
+let t4iFgIdLogs = T4eLogBox()
+let t4iFgIdResultBox = T4hLockedBox<ForceUnmountOutcome?>(nil)
+t4iIdentityBox.set(t4hIdA)
+DispatchQueue.global(qos: .utility).async {
+    let r = ServerMount.forceUnmount(
+        path: t4iFgIdDir.path,
+        umountExecutable: t4iFgIdScript.path,
+        diskutilExecutable: t4iFgIdDiskScript.path,
+        umountTimeout: 8.0,
+        diskutilTimeout: 8.0,
+        backgroundRetries: 1,
+        retryDelay: 0.05,
+        isMounted: { _ in FileManager.default.fileExists(atPath: t4iFgIdMarker.path) },
+        log: { t4iFgIdLogs.append($0) },
+        isSMB: true
+    )
+    t4iFgIdResultBox.set(r)
+}
+let t4iFgIdStartedOK = t4eWait(timeout: 10.0) {
+    FileManager.default.fileExists(atPath: t4iFgIdStarted.path)
+}
+check(t4iFgIdStartedOK, "T4i 前景身份变化用例：umount 已启动（屏障就绪）")
+t4iIdentityBox.set(t4hIdB)
+FileManager.default.createFile(atPath: t4iFgIdGate.path, contents: Data())
+let t4iFgIdDone = t4eWait(timeout: 10.0) { t4iFgIdResultBox.get() != nil }
+check(t4iFgIdDone && t4iFgIdResultBox.get() == .cancelledHealthy,
+      "T4i P1-1 前景 umount 后 diskutil 前身份变化返回 cancelledHealthy")
+checkEqual(t4iLineCount(t4iFgIdDiskLog), 0,
+           "T4i P1-1 前景身份变化后 diskutil 未启动")
+check(t4iFgIdLogs.contains("挂载身份已变化"), "T4i P1-1 前景身份变化取消记录日志")
+
+// 19.5b 前景 diskutil 执行期间 invalidate：完成后不得再调度新后台重试
+t4iIdentityBox.set(t4hIdA)
+let t4iFgInvDir = t4iBase.appendingPathComponent("fg-invalidate-during-diskutil", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4iFgInvDir, withIntermediateDirectories: true)
+let t4iFgInvMarker = t4iFgInvDir.appendingPathComponent("mounted")
+try? "1".write(to: t4iFgInvMarker, atomically: true, encoding: .utf8)
+let t4iFgInvCount = t4iFgInvDir.appendingPathComponent("umount-count")
+let t4iFgInvUmount = t4iFgInvDir.appendingPathComponent("fake-umount.sh")
+_ = t4iWriteCountingFailUmount(t4iFgInvUmount, count: t4iFgInvCount)
+let t4iFgInvDiskCount = t4iFgInvDir.appendingPathComponent("disk-count")
+let t4iFgInvDiskStarted = t4iFgInvDir.appendingPathComponent("disk-started")
+let t4iFgInvDiskGate = t4iFgInvDir.appendingPathComponent("disk-gate")
+let t4iFgInvDisk = t4iFgInvDir.appendingPathComponent("fake-diskutil.sh")
+_ = t4eWriteScript(t4iFgInvDisk, """
+#!/bin/sh
+c=$(cat \(t4eShQuote(t4iFgInvDiskCount.path)) 2>/dev/null || echo 0)
+c=$((c + 1))
+echo "$c" > \(t4eShQuote(t4iFgInvDiskCount.path))
+if [ "$c" -eq 1 ]; then
+  : > \(t4eShQuote(t4iFgInvDiskStarted.path))
+  while [ ! -f \(t4eShQuote(t4iFgInvDiskGate.path)) ]; do sleep 0.01; done
+fi
+exit 1
+""")
+let t4iFgInvLogs = T4eLogBox()
+let t4iFgInvResultBox = T4hLockedBox<ForceUnmountOutcome?>(nil)
+DispatchQueue.global(qos: .userInitiated).async {
+    let r = ServerMount.forceUnmount(
+        path: t4iFgInvDir.path,
+        umountExecutable: t4iFgInvUmount.path,
+        diskutilExecutable: t4iFgInvDisk.path,
+        umountTimeout: 8.0,
+        diskutilTimeout: 8.0,
+        backgroundRetries: 1,
+        retryDelay: 0.05,
+        isMounted: { _ in FileManager.default.fileExists(atPath: t4iFgInvMarker.path) },
+        log: { t4iFgInvLogs.append($0) },
+        isSMB: true
+    )
+    t4iFgInvResultBox.set(r)
+}
+let t4iFgInvStartedOK = t4eWait(timeout: 10.0) {
+    FileManager.default.fileExists(atPath: t4iFgInvDiskStarted.path)
+}
+check(t4iFgInvStartedOK, "T4i 前景 diskutil invalidate 用例：diskutil 已启动（屏障就绪）")
+let t4iFgInvGenBefore = ServerMount.unmountRetryGenerationForTesting(t4iFgInvDir.path)
+let t4iFgInvDone = T4hLockedBox(false)
+let t4iFgInvLogsOuter = T4eLogBox()
+DispatchQueue.global(qos: .utility).async {
+    ServerMount.invalidateUnmountRetry(for: t4iFgInvDir.path, reason: "测试新挂载成功",
+                                       log: { t4iFgInvLogsOuter.append($0) })
+    t4iFgInvDone.set(true)
+}
+let t4iFgInvGenAdvanced = t4eWait(timeout: 10.0) {
+    ServerMount.unmountRetryGenerationForTesting(t4iFgInvDir.path) != t4iFgInvGenBefore
+}
+check(t4iFgInvGenAdvanced && !t4iFgInvDone.get(),
+      "T4i P1-1 前景 diskutil 期间 invalidate 先原子失效并等待路径锁")
+FileManager.default.createFile(atPath: t4iFgInvDiskGate.path, contents: Data())
+let t4iFgInvFinished = t4eWait(timeout: 10.0) {
+    t4iFgInvResultBox.get() != nil && t4iFgInvDone.get()
+}
+check(t4iFgInvFinished && t4iFgInvResultBox.get() == .cancelledHealthy,
+      "T4i P1-1 前景 diskutil 期间 invalidate 后返回 cancelledHealthy")
+check(t4iFgInvLogs.contains("卸载已失效（挂载状态已变化）"),
+      "T4i P1-1 前景 invalidate 后记录卸载失效取消日志")
+_ = t4eWait(timeout: 0.3) { false }
+checkEqual(t4iText(t4iFgInvCount), "1\n",
+           "T4i P1-1 前景 invalidate 后不再调度新后台 umount")
+checkEqual(t4iText(t4iFgInvDiskCount), "1\n",
+           "T4i P1-1 前景 invalidate 后不再追加 diskutil 子进程")
+
+// 19.6 前景 doMount 宽限失败路径遇到 cancelledHealthy：按健康挂载处理且不删除桌面软链
+let t4iOrigMountProbe = ServerMount.mountProbeForTesting
+let t4iOrigReadableProbe = ServerMount.readableProbeForTesting
+let t4iOrigForceHook = ServerMount.forceUnmountHookForTesting
+let t4iOrigReadyTimeout = ServerMount.smbMountReadyTimeout
+let t4iOrigDesktopRoot = ServerMount.desktopRootOverrideForTesting
+let t4iOrigMountsRoot = ServerMount.mountsRootOverrideForTesting
+let t4iOrigUmountOverride = ServerMount.umountExecutableOverrideForTesting
+let t4iOrigDiskOverride = ServerMount.diskutilExecutableOverrideForTesting
+let t4iAliasDesktop = t4iBase.appendingPathComponent("alias-desktop", isDirectory: true)
+let t4iAliasMounts = t4iBase.appendingPathComponent("alias-mounts", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4iAliasDesktop, withIntermediateDirectories: true)
+try? FileManager.default.createDirectory(at: t4iAliasMounts, withIntermediateDirectories: true)
+ServerMount.desktopRootOverrideForTesting = t4iAliasDesktop.path
+ServerMount.mountsRootOverrideForTesting = t4iAliasMounts.path
+var t4iAliasProfile = ServerProfile()
+t4iAliasProfile.id = UUID()
+t4iAliasProfile.name = "T4iAliasSMB"
+t4iAliasProfile.host = "127.0.0.1"
+t4iAliasProfile.port = 1
+t4iAliasProfile.protocolType = .smb
+t4iAliasProfile.smbShare = "NIU"
+t4iAliasProfile.remotePath = ""
+t4iAliasProfile.password = ""
+t4iAliasProfile.smbCredentialPending = false
+t4iAliasProfile.username = "u"
+t4iAliasProfile.enabled = true
+let t4iAliasMountPoint = "\(ServerMount.mountsRoot)/T4iAliasSMB"
+try? FileManager.default.createDirectory(atPath: t4iAliasMountPoint, withIntermediateDirectories: true)
+let t4iAliasLink = t4iAliasDesktop.appendingPathComponent("T4iAliasSMB")
+try? FileManager.default.createSymbolicLink(atPath: t4iAliasLink.path,
+                                            withDestinationPath: t4iAliasMountPoint)
+let t4iAliasUmountLog = t4iBase.appendingPathComponent("alias-umount.log")
+let t4iAliasDiskLog = t4iBase.appendingPathComponent("alias-diskutil.log")
+let t4iAliasUmountScript = t4iBase.appendingPathComponent("alias-fake-umount.sh")
+let t4iAliasDiskScript = t4iBase.appendingPathComponent("alias-fake-diskutil.sh")
+_ = t4iWriteRecorder(t4iAliasUmountScript, logFile: t4iAliasUmountLog)
+_ = t4iWriteRecorder(t4iAliasDiskScript, logFile: t4iAliasDiskLog)
+ServerMount.umountExecutableOverrideForTesting = t4iAliasUmountScript.path
+ServerMount.diskutilExecutableOverrideForTesting = t4iAliasDiskScript.path
+ServerMount.forceUnmountHookForTesting = nil
+ServerMount.mountProbeForTesting = { $0 == t4iAliasMountPoint }
+var t4iAliasReadableCalls = 0
+ServerMount.readableProbeForTesting = { _ in
+    t4iAliasReadableCalls += 1
+    return t4iAliasReadableCalls >= 4
+}
+ServerMount.smbMountReadyTimeout = 0.2
+t4iIdentityBox.set(t4hIdA)
+let t4iAliasMount = ServerMount(
+    profile: t4iAliasProfile,
+    slug: "T4iAliasSMB",
+    remoteName: "srv_t4i_alias",
+    confURL: t4iBase.appendingPathComponent("t4i-alias.conf"),
+    rcloneURL: URL(fileURLWithPath: "/usr/bin/true"),
+    logURL: t4iBase.appendingPathComponent("t4i-alias.log")
+)
+t4iAliasMount.start()
+let t4iAliasMounted = t4eWait(timeout: 6.0) {
+    t4iAliasMount.mounted && t4iAliasMount.message == L("SMB 已挂载")
+}
+check(t4iAliasMounted, "T4i P1-1 doMount 宽限失败遇 cancelledHealthy 走健康挂载结果")
+check(t4iAliasReadableCalls >= 4, "T4i 取消判定实际调用了恢复可读探测（\(t4iAliasReadableCalls) 次）")
+check(!FileManager.default.fileExists(atPath: t4iAliasUmountLog.path),
+      "T4i P1-1 cancelledHealthy 的前景卸载未调用 umount")
+check(!FileManager.default.fileExists(atPath: t4iAliasDiskLog.path),
+      "T4i P1-1 cancelledHealthy 的前景卸载未调用 diskutil")
+check((try? FileManager.default.destinationOfSymbolicLink(atPath: t4iAliasLink.path)) == t4iAliasMountPoint,
+      "T4i P1-1 前景 cancelledHealthy 未删除桌面软链且保持指向挂载点")
+t4iAliasMount.stopEverything(unmount: false)
+_ = t4eWait(timeout: 2.0) { t4iAliasMount.message == L("已停止") }
+ServerMount.mountProbeForTesting = t4iOrigMountProbe
+ServerMount.readableProbeForTesting = t4iOrigReadableProbe
+ServerMount.forceUnmountHookForTesting = t4iOrigForceHook
+ServerMount.smbMountReadyTimeout = t4iOrigReadyTimeout
+ServerMount.desktopRootOverrideForTesting = t4iOrigDesktopRoot
+ServerMount.mountsRootOverrideForTesting = t4iOrigMountsRoot
+ServerMount.umountExecutableOverrideForTesting = t4iOrigUmountOverride
+ServerMount.diskutilExecutableOverrideForTesting = t4iOrigDiskOverride
+
+// 19.7 前景与后台同路径不并发启动 umount/diskutil（文件屏障检测重叠）
+t4iIdentityBox.set(t4hIdA)
+let t4iConcDir = t4iBase.appendingPathComponent("concurrent-same-path", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4iConcDir, withIntermediateDirectories: true)
+let t4iConcMarker = t4iConcDir.appendingPathComponent("mounted")
+try? "1".write(to: t4iConcMarker, atomically: true, encoding: .utf8)
+func t4iWriteBusyRecorder(_ url: URL, exitCode: Int, sleepSeconds: String) -> Bool {
+    let content = """
+#!/bin/sh
+d=$(dirname "$0")
+if ! mkdir "$d/active" 2>/dev/null; then
+  echo overlap >> "$d/overlap"
+fi
+sleep \(sleepSeconds)
+rmdir "$d/active" 2>/dev/null || true
+exit \(exitCode)
+"""
+    return t4eWriteScript(url, content)
+}
+let t4iConcUmountScript = t4iConcDir.appendingPathComponent("fake-umount.sh")
+let t4iConcDiskScript = t4iConcDir.appendingPathComponent("fake-diskutil.sh")
+_ = t4iWriteBusyRecorder(t4iConcUmountScript, exitCode: 1, sleepSeconds: "0.35")
+_ = t4iWriteBusyRecorder(t4iConcDiskScript, exitCode: 1, sleepSeconds: "0.1")
+let t4iConcLogs = T4eLogBox()
+let t4iConcIsMounted: (String) -> Bool = { _ in
+    FileManager.default.fileExists(atPath: t4iConcMarker.path)
+}
+let t4iConcFirst = ServerMount.forceUnmount(
+    path: t4iConcDir.path,
+    umountExecutable: t4iConcUmountScript.path,
+    diskutilExecutable: t4iConcDiskScript.path,
+    umountTimeout: 8.0,
+    diskutilTimeout: 8.0,
+    backgroundRetries: 1,
+    retryDelay: 0.05,
+    isMounted: t4iConcIsMounted,
+    log: { t4iConcLogs.append($0) },
+    isSMB: true
+)
+check(t4iConcFirst == .failed, "T4i 并发保护用例：首次前景卸载失败并调度后台")
+let t4iConcBgStarted = t4eWait(timeout: 10.0) {
+    FileManager.default.fileExists(atPath: t4iConcDir.appendingPathComponent("active").path)
+}
+check(t4iConcBgStarted, "T4i 并发保护用例：后台重试正在执行子进程（active 屏障）")
+let t4iConcSecondLogs = T4eLogBox()
+let t4iConcSecond = ServerMount.forceUnmount(
+    path: t4iConcDir.path,
+    umountExecutable: t4iConcUmountScript.path,
+    diskutilExecutable: t4iConcDiskScript.path,
+    umountTimeout: 8.0,
+    diskutilTimeout: 8.0,
+    backgroundRetries: 0,
+    retryDelay: 0,
+    isMounted: t4iConcIsMounted,
+    log: { t4iConcSecondLogs.append($0) },
+    isSMB: true
+)
+check(t4iConcSecond == .failed, "T4i 并发保护用例：等待后台释放路径锁后前景卸载执行")
+check(!FileManager.default.fileExists(atPath: t4iConcDir.appendingPathComponent("overlap").path),
+      "T4i P1-1 同路径前景与后台卸载子进程串行执行无重叠")
+
+// 19.8 P2-3 无卷身份 / 失败时身份变化：不调度后台重试并如实记录
+let t4iNilDir = t4iBase.appendingPathComponent("nil-identity", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4iNilDir, withIntermediateDirectories: true)
+let t4iNilMarker = t4iNilDir.appendingPathComponent("mounted")
+try? "1".write(to: t4iNilMarker, atomically: true, encoding: .utf8)
+let t4iNilUmountLog = t4iNilDir.appendingPathComponent("umount.log")
+let t4iNilDiskLog = t4iNilDir.appendingPathComponent("diskutil.log")
+let t4iNilUmountScript = t4iNilDir.appendingPathComponent("fake-umount.sh")
+let t4iNilDiskScript = t4iNilDir.appendingPathComponent("fake-diskutil.sh")
+_ = t4iWriteRecorder(t4iNilUmountScript, logFile: t4iNilUmountLog)
+_ = t4iWriteRecorder(t4iNilDiskScript, logFile: t4iNilDiskLog)
+ServerMount.mountIdentityProviderForTesting = { _ in nil }
+let t4iNilLogs = T4eLogBox()
+let t4iNilResult = ServerMount.forceUnmount(
+    path: t4iNilDir.path,
+    umountExecutable: t4iNilUmountScript.path,
+    diskutilExecutable: t4iNilDiskScript.path,
+    umountTimeout: 8.0,
+    diskutilTimeout: 8.0,
+    backgroundRetries: 1,
+    retryDelay: 0.05,
+    isMounted: { _ in FileManager.default.fileExists(atPath: t4iNilMarker.path) },
+    log: { t4iNilLogs.append($0) },
+    isSMB: true
+)
+check(t4iNilResult == .failed, "T4i P2-3 无卷身份：前景失败返回 failed")
+_ = t4eWait(timeout: 0.3) { false }
+check(t4iNilLogs.contains("无法确认挂载卷身份") &&
+      t4iNilLogs.contains("已取消后台卸载重试 \(t4iNilDir.path)") &&
+      !t4iNilLogs.contains("已转后台"),
+      "T4i P2-3 无卷身份不调度后台重试并如实记录（不误报已转后台）")
+checkEqual(t4iLineCount(t4iNilUmountLog), 1, "T4i P2-3 无卷身份未追加后台 umount")
+checkEqual(t4iLineCount(t4iNilDiskLog), 1, "T4i P2-3 无卷身份仅前景 diskutil 1 次")
+
+let t4iSwapDir = t4iBase.appendingPathComponent("identity-changed-on-failure", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4iSwapDir, withIntermediateDirectories: true)
+let t4iSwapMarker = t4iSwapDir.appendingPathComponent("mounted")
+try? "1".write(to: t4iSwapMarker, atomically: true, encoding: .utf8)
+let t4iSwapUmountLog = t4iSwapDir.appendingPathComponent("umount.log")
+let t4iSwapDiskLog = t4iSwapDir.appendingPathComponent("diskutil.log")
+let t4iSwapUmountScript = t4iSwapDir.appendingPathComponent("fake-umount.sh")
+let t4iSwapDiskScript = t4iSwapDir.appendingPathComponent("fake-diskutil.sh")
+_ = t4iWriteRecorder(t4iSwapUmountScript, logFile: t4iSwapUmountLog)
+_ = t4iWriteRecorder(t4iSwapDiskScript, logFile: t4iSwapDiskLog)
+let t4iSwapCounter = T4hLockedBox(0)
+ServerMount.mountIdentityProviderForTesting = { _ in
+    let n = t4iSwapCounter.get() + 1
+    t4iSwapCounter.set(n)
+    return n >= 4 ? t4hIdB : t4hIdA
+}
+let t4iSwapLogs = T4eLogBox()
+let t4iSwapResult = ServerMount.forceUnmount(
+    path: t4iSwapDir.path,
+    umountExecutable: t4iSwapUmountScript.path,
+    diskutilExecutable: t4iSwapDiskScript.path,
+    umountTimeout: 8.0,
+    diskutilTimeout: 8.0,
+    backgroundRetries: 1,
+    retryDelay: 0.05,
+    isMounted: { _ in FileManager.default.fileExists(atPath: t4iSwapMarker.path) },
+    log: { t4iSwapLogs.append($0) },
+    isSMB: true
+)
+check(t4iSwapResult == .failed, "T4i P2-3 失败时身份变化：前景返回 failed")
+_ = t4eWait(timeout: 0.3) { false }
+check(t4iSwapLogs.contains("挂载卷身份已变化或无法确认") &&
+      t4iSwapLogs.contains("已取消后台卸载重试 \(t4iSwapDir.path)") &&
+      !t4iSwapLogs.contains("已转后台"),
+      "T4i P2-3 失败时目标卷身份变化不调度后台重试并如实记录")
+checkEqual(t4iLineCount(t4iSwapUmountLog), 1, "T4i P2-3 身份变化未追加后台 umount")
+
+// 19.9 P2-4 调度结果文案：skippedExisting / skippedExhausted 不再先报已转后台；invalidate 清 exhausted
+t4iIdentityBox.set(t4hIdA)
+ServerMount.mountIdentityProviderForTesting = { _ in t4iIdentityBox.get() }
+let t4iExistDir = t4iBase.appendingPathComponent("schedule-existing", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4iExistDir, withIntermediateDirectories: true)
+let t4iExistMarker = t4iExistDir.appendingPathComponent("mounted")
+try? "1".write(to: t4iExistMarker, atomically: true, encoding: .utf8)
+let t4iExistCount = t4iExistDir.appendingPathComponent("count")
+let t4iExistScript = t4iExistDir.appendingPathComponent("fake-umount.sh")
+_ = t4iWriteCountingFailUmount(t4iExistScript, count: t4iExistCount)
+let t4iExistIsMounted: (String) -> Bool = { _ in
+    FileManager.default.fileExists(atPath: t4iExistMarker.path)
+}
+let t4iExistLogs1 = T4eLogBox()
+let t4iExistR1 = ServerMount.forceUnmount(
+    path: t4iExistDir.path,
+    umountExecutable: t4iExistScript.path,
+    diskutilExecutable: "/usr/bin/false",
+    umountTimeout: 8.0,
+    diskutilTimeout: 8.0,
+    backgroundRetries: 1,
+    retryDelay: 4.0,
+    isMounted: t4iExistIsMounted,
+    log: { t4iExistLogs1.append($0) },
+    isSMB: true
+)
+check(t4iExistR1 == .failed && t4iExistLogs1.contains("已转后台有界重试"),
+      "T4i P2-4 首次失败实际调度后台重试并记录已转后台")
+let t4iExistLogs2 = T4eLogBox()
+let t4iExistR2 = ServerMount.forceUnmount(
+    path: t4iExistDir.path,
+    umountExecutable: t4iExistScript.path,
+    diskutilExecutable: "/usr/bin/false",
+    umountTimeout: 8.0,
+    diskutilTimeout: 8.0,
+    backgroundRetries: 1,
+    retryDelay: 4.0,
+    isMounted: t4iExistIsMounted,
+    log: { t4iExistLogs2.append($0) },
+    isSMB: true
+)
+check(t4iExistR2 == .failed, "T4i P2-4 已有计划时第二次前景失败返回 failed")
+check(t4iExistLogs2.contains("已有后台卸载重试在进行，未重复调度") &&
+      !t4iExistLogs2.contains("已转后台") && !t4iExistLogs2.contains("不再重复调度"),
+      "T4i P2-4 skippedExisting 文案与实际调度结果一致（不误报已转后台）")
+ServerMount.invalidateUnmountRetry(for: t4iExistDir.path, reason: "测试清理")
+check(!ServerMount.hasScheduledUnmountRetryForTesting(t4iExistDir.path),
+      "T4i P2-4 invalidate 立即移除已排队后台重试计划")
+_ = t4eWait(timeout: 0.2) { false }
+checkEqual(t4iText(t4iExistCount), "2\n",
+           "T4i P2-4 已有计划期间仅两次前景 umount，invalidate 后旧计划 no-op")
+
+let t4iClearDir = t4iBase.appendingPathComponent("schedule-exhausted-cleared", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4iClearDir, withIntermediateDirectories: true)
+let t4iClearMarker = t4iClearDir.appendingPathComponent("mounted")
+try? "1".write(to: t4iClearMarker, atomically: true, encoding: .utf8)
+let t4iClearCount = t4iClearDir.appendingPathComponent("count")
+let t4iClearScript = t4iClearDir.appendingPathComponent("fake-umount.sh")
+_ = t4iWriteCountingFailUmount(t4iClearScript, count: t4iClearCount)
+let t4iClearIsMounted: (String) -> Bool = { _ in
+    FileManager.default.fileExists(atPath: t4iClearMarker.path)
+}
+let t4iClearLogs1 = T4eLogBox()
+let t4iClearR1 = ServerMount.forceUnmount(
+    path: t4iClearDir.path,
+    umountExecutable: t4iClearScript.path,
+    diskutilExecutable: "/usr/bin/false",
+    umountTimeout: 8.0,
+    diskutilTimeout: 8.0,
+    backgroundRetries: 1,
+    retryDelay: 0.05,
+    isMounted: t4iClearIsMounted,
+    log: { t4iClearLogs1.append($0) },
+    isSMB: true
+)
+check(t4iClearR1 == .failed, "T4i P2-4 耗尽测试：首次失败调度")
+let t4iClearExhausted = t4eWait(timeout: 10.0) {
+    t4iClearLogs1.contains("SMB 卸载后台重试仍失败")
+}
+check(t4iClearExhausted, "T4i P2-4 后台有界重试耗尽")
+checkEqual(t4iText(t4iClearCount), "2\n", "T4i P2-4 耗尽时前景+后台共 2 次")
+let t4iClearLogs2 = T4eLogBox()
+let t4iClearR2 = ServerMount.forceUnmount(
+    path: t4iClearDir.path,
+    umountExecutable: t4iClearScript.path,
+    diskutilExecutable: "/usr/bin/false",
+    umountTimeout: 8.0,
+    diskutilTimeout: 8.0,
+    backgroundRetries: 1,
+    retryDelay: 0.05,
+    isMounted: t4iClearIsMounted,
+    log: { t4iClearLogs2.append($0) },
+    isSMB: true
+)
+check(t4iClearR2 == .failed, "T4i P2-4 exhausted 后前景失败返回 failed")
+check(t4iClearLogs2.contains("不再重复调度") &&
+      !t4iClearLogs2.contains("已转后台"),
+      "T4i P2-4 skippedExhausted 文案不先报已转后台")
+ServerMount.invalidateUnmountRetry(for: t4iClearDir.path, reason: "手动重新卸载")
+let t4iClearLogs3 = T4eLogBox()
+let t4iClearR3 = ServerMount.forceUnmount(
+    path: t4iClearDir.path,
+    umountExecutable: t4iClearScript.path,
+    diskutilExecutable: "/usr/bin/false",
+    umountTimeout: 8.0,
+    diskutilTimeout: 8.0,
+    backgroundRetries: 1,
+    retryDelay: 0.05,
+    isMounted: t4iClearIsMounted,
+    log: { t4iClearLogs3.append($0) },
+    isSMB: true
+)
+check(t4iClearR3 == .failed && t4iClearLogs3.contains("已转后台有界重试"),
+      "T4i P2-4 invalidate 清除 exhausted 后可重新调度后台重试")
+let t4iClearRetryDone = t4eWait(timeout: 10.0) {
+    t4iClearLogs3.contains("SMB 卸载后台重试仍失败")
+}
+check(t4iClearRetryDone, "T4i P2-4 清除 exhausted 后新后台重试链有界完成")
+checkEqual(t4iText(t4iClearCount), "5\n",
+           "T4i P2-4 清除 exhausted 后新增前景+后台各 1 次共 5 次")
+
+ServerMount.mountIdentityProviderForTesting = t4iOrigIdentityProvider
 
 // MARK: - 收尾：恢复测试钩子、清理临时目录、断言真实配置未变
 

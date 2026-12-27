@@ -177,6 +177,12 @@ final class L10n {
             "SMB mount timed out and was stopped to keep Finder responsive",
         "SMB 卸载超时：已转后台重试，请检查 NAS 网络与响应":
             "SMB unmount timed out — retrying in the background; check the NAS network and responsiveness",
+        "SMB 卸载未完成：已有后台重试在进行，请稍后重试":
+            "SMB unmount incomplete — a background retry is already in progress; try again shortly",
+        "SMB 卸载未完成：同一挂载已执行完有界重试，请检查 NAS 连接并手动重新卸载/重连":
+            "SMB unmount incomplete — bounded background retries already finished for this mount; check the NAS connection and unmount or reconnect manually",
+        "SMB 卸载失败：无法确认挂载卷身份或已取消后台重试，请检查 NAS 连接":
+            "SMB unmount failed — could not confirm the mounted volume identity or the background retry was canceled; check the NAS connection",
         "SMB 认证失败：检查用户名与密码（可重新编辑保存凭据）":
             "SMB authentication failed — check username and password (edit and save to update credentials)",
         "SMB 共享名或子目录不存在：检查 NAS 共享列表":
@@ -348,6 +354,12 @@ final class L10n {
             "Монтирование SMB превысило время ожидания и остановлено, чтобы Finder не зависал",
         "SMB 卸载超时：已转后台重试，请检查 NAS 网络与响应":
             "Размонтирование SMB превысило время ожидания — повтор выполняется в фоне; проверьте сеть и отзывчивость NAS",
+        "SMB 卸载未完成：已有后台重试在进行，请稍后重试":
+            "Размонтирование SMB не завершено — фоновая повторная попытка уже выполняется; повторите позже",
+        "SMB 卸载未完成：同一挂载已执行完有界重试，请检查 NAS 连接并手动重新卸载/重连":
+            "Размонтирование SMB не завершено — ограниченные фоновые попытки для этого монтирования уже исчерпаны; проверьте подключение к NAS и размонтируйте или переподключитесь вручную",
+        "SMB 卸载失败：无法确认挂载卷身份或已取消后台重试，请检查 NAS 连接":
+            "Не удалось размонтировать SMB — не удалось подтвердить идентичность тома или фоновая повторная попытка отменена; проверьте подключение к NAS",
         "SMB 认证失败：检查用户名与密码（可重新编辑保存凭据）":
             "Ошибка проверки подлинности SMB — проверьте имя пользователя и пароль (сохраните настройки заново)",
         "SMB 共享名或子目录不存在：检查 NAS 共享列表":
