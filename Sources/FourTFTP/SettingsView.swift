@@ -98,6 +98,33 @@ struct SettingsView: View {
         }
     }
 
+    // MARK: 绑定（替代 macOS 14 起弃用的单参数 onChange，保持 macOS 13 兼容）
+
+    private var selectionBinding: Binding<UUID?> {
+        Binding(get: { selectedID }, set: { newValue in
+            selectedID = newValue
+            if let id = newValue { load(id) }
+        })
+    }
+
+    private var langChoiceBinding: Binding<AppLang> {
+        Binding(get: { langChoice }, set: { v in
+            langChoice = v
+            if v != L10n.shared.setting {
+                L10n.shared.setting = v
+                relaunchApp()
+            }
+        })
+    }
+
+    private var protocolTypeBinding: Binding<ServerProtocol> {
+        Binding(get: { draft.protocolType }, set: { proto in
+            guard proto != draft.protocolType else { return }
+            draft.protocolType = proto
+            applyProtocolDefaults(proto)
+        })
+    }
+
     // MARK: 左侧列表
 
     private var sidebar: some View {
@@ -115,16 +142,13 @@ struct SettingsView: View {
                 }
                 .frame(maxWidth: .infinity)
             } else {
-                List(selection: $selectedID) {
+                List(selection: selectionBinding) {
                     ForEach(model.mounts) { m in
                         ServerRow(mount: m)
                             .tag(m.id as UUID?)
                     }
                 }
                 .listStyle(.sidebar)
-                .onChange(of: selectedID) { newValue in
-                    if let id = newValue { load(id) }
-                }
             }
 
             Divider()
@@ -156,7 +180,7 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
                 Spacer()
-                Picker("", selection: $langChoice) {
+                Picker("", selection: langChoiceBinding) {
                     ForEach(AppLang.allCases) { l in
                         Text(l.label).tag(l)
                     }
@@ -164,12 +188,6 @@ struct SettingsView: View {
                 .labelsHidden()
                 .pickerStyle(.menu)
                 .frame(width: 118)
-                .onChange(of: langChoice) { v in
-                    if v != L10n.shared.setting {
-                        L10n.shared.setting = v
-                        relaunchApp()
-                    }
-                }
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
@@ -190,7 +208,7 @@ struct SettingsView: View {
             Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
                 GridRow {
                     label(L("协议"))
-                    Picker("", selection: $draft.protocolType) {
+                    Picker("", selection: protocolTypeBinding) {
                         ForEach(ServerProtocol.allCases) { proto in
                             Text(L(proto.displayKey)).tag(proto)
                         }
@@ -198,9 +216,6 @@ struct SettingsView: View {
                     .labelsHidden()
                     .pickerStyle(.segmented)
                     .frame(width: 320)
-                    .onChange(of: draft.protocolType) { proto in
-                        applyProtocolDefaults(proto)
-                    }
                 }
                 GridRow {
                     label("")

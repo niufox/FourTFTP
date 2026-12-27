@@ -29,8 +29,10 @@ final class ServerMount: ObservableObject, Identifiable {
     private var offlineTicks = 0
     private var tickCount = 0
     private var lastStateKey = ""
-    private var started = false
+    private(set) var started = false
     private var daemonStdout: FileHandle?
+    /// 最近一次 doMount 产生的具体失败提示（如钥匙串读取失败），避免被调用方通用文案覆盖
+    private var mountFailureMessage: String?
 
     /// SMB 密码在 nsmb.conf 中的生命周期：进程存活期间保留，认证完成/进程退出/超时后尽早原子擦除。
     /// 由 queue 串行访问，避免固定延迟擦除过早导致认证失败或过晚导致明文残留。
@@ -46,8 +48,10 @@ final class ServerMount: ObservableObject, Identifiable {
         self.confURL = confURL
         self.rcloneURL = rcloneURL
         self.logURL = logURL
-        let home = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/4T FTP/smb-home-\(remoteName)", isDirectory: true)
+        // 与 AppStore.supportDir 同源：生产环境为 ~/Library/Application Support/4T FTP，
+        // 测试注入临时目录时隔离 HOME 一并落在临时目录，绝不触碰真实支持目录。
+        let home = AppStore.supportDir
+            .appendingPathComponent("smb-home-\(remoteName)", isDirectory: true)
         self.smbHomeURL = home
         self.smbRcURL = home.appendingPathComponent("Library/Preferences/nsmb.conf")
         self.queue = DispatchQueue(label: "com.fourtftp.\(profile.id.uuidString.prefix(8))", qos: .utility)
@@ -55,9 +59,13 @@ final class ServerMount: ObservableObject, Identifiable {
 
     // MARK: - 派生属性
 
+    /// 测试专用：覆盖挂载根目录，避免隔离测试在真实 ~/Mounts 下建目录；生产环境为 nil。
+    static var mountsRootOverrideForTesting: String?
+
     /// 所有卷统一挂在 ~/Mounts 下（普通用户有写权限，挂载不需要 root）
     static var mountsRoot: String {
-        FileManager.default.homeDirectoryForCurrentUser
+        if let override = mountsRootOverrideForTesting { return override }
+        return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Mounts").path
     }
 
@@ -116,17 +124,34 @@ final class ServerMount: ObservableObject, Identifiable {
             }
             return
         }
+        // 凭据待保存：钥匙串未写入成功，绝不启动挂载（startAll/addServer/updateServer 共用入口），
+        // 否则 notFound 会被误判为无密码而静默 guest 挂载。
+        if isSMB && profile.smbCredentialPending {
+            started = false
+            let msg = L("读取 SMB 凭据失败，请重新输入密码并保存")
+            appendLog("启动跳过：SMB 凭据尚未成功保存到钥匙串，拒绝静默 guest 挂载")
+            publish {
+                self.mounted = false
+                self.localOK = false
+                self.message = msg
+            }
+            return
+        }
         started = true
         queue.async { [weak self] in
             guard let self = self else { return }
             self.prepareTransport()
             let ok = self.doMount()
+            let failure = self.mountFailureMessage
             self.publish {
                 self.mounted = ok
                 self.serverOK = self.probeServer()
                 self.localOK = ok
                 if ok {
                     self.message = L(self.isSMB ? "SMB 已挂载" : "已挂载")
+                } else if let failure = failure {
+                    // 保留 doSMBMount 的具体失败原因（钥匙串读取失败/认证失败/超时等），不被通用文案覆盖
+                    self.message = failure
                 } else if !self.serverOK {
                     self.message = L(self.isSMB ? "SMB 服务未就绪：检查 NAS 的 SMB 开关与 \(self.profile.port) 端口"
                                                 : "SFTP 服务未就绪：检查网络与服务器 SSH 端口")
@@ -207,18 +232,28 @@ final class ServerMount: ObservableObject, Identifiable {
             }
             self.offlineTicks = 0
             self.lastStateKey = ""
-            if new.enabled {
+            if new.enabled && new.protocolType == .smb && new.smbCredentialPending {
+                self.started = false
+                let msg = L("读取 SMB 凭据失败，请重新输入密码并保存")
+                self.appendLog("配置更新跳过：SMB 凭据尚未成功保存到钥匙串，拒绝静默 guest 挂载")
+                self.publish {
+                    self.mounted = false
+                    self.localOK = false
+                    self.message = msg
+                }
+            } else if new.enabled {
                 self.started = true
                 self.prepareTransport()
                 let ok = self.doMount()
+                let failure = self.mountFailureMessage
                 self.publish {
                     self.mounted = ok
                     self.serverOK = self.probeServer()
                     self.localOK = ok
                     self.message = ok
                         ? L(new.protocolType == .smb ? "SMB 已挂载" : "配置已生效，已挂载")
-                        : L(new.protocolType == .smb ? "SMB 挂载失败：检查共享名、账号密码与 NAS 的 SMB 设置"
-                                                    : "配置已生效，等待挂载")
+                        : (failure ?? L(new.protocolType == .smb ? "SMB 挂载失败：检查共享名、账号密码与 NAS 的 SMB 设置"
+                                                                : "配置已生效，等待挂载"))
                 }
             } else {
                 self.publish { self.mounted = false; self.localOK = false; self.message = L("已停用") }
@@ -229,9 +264,12 @@ final class ServerMount: ObservableObject, Identifiable {
     // MARK: - 周期检查
 
     func tick() {
-        guard profile.enabled, profile.isValid else { return }
+        // 未启动/凭据待保存的挂载对象绝不参与周期检查，避免未启动对象经 remount 触发 guest 挂载
+        guard started, profile.enabled, profile.isValid else { return }
+        guard !(isSMB && profile.smbCredentialPending) else { return }
         queue.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.started else { return }
+            guard !(self.isSMB && self.profile.smbCredentialPending) else { return }
             if self.checking { return }
             self.checking = true
             defer { self.checking = false }
@@ -283,11 +321,12 @@ final class ServerMount: ObservableObject, Identifiable {
                     }
                 case .remount:
                     let ok = self.doMount()
+                    let failure = self.mountFailureMessage
                     self.publish {
                         self.mounted = ok
                         self.message = ok
                             ? L("SMB 已自动挂载")
-                            : L("SMB 未挂载，正在等待重试")
+                            : (failure ?? L("SMB 未挂载，正在等待重试"))
                     }
                 case .transportFailed:
                     if isMounted { self.performUmount() }
@@ -351,13 +390,14 @@ final class ServerMount: ObservableObject, Identifiable {
             self.prepareTransport()
             _ = self.waitForService(timeout: 6)
             let ok = self.doMount()
+            let failure = self.mountFailureMessage
             self.publish {
                 self.mounted = ok
                 self.localOK = ok
                 self.serverOK = self.probeServer()
                 self.message = ok
                     ? L(self.isSMB ? "SMB 重连完成" : "重连完成")
-                    : L(self.isSMB ? "SMB 重连失败" : "重连失败")
+                    : (failure ?? L(self.isSMB ? "SMB 重连失败" : "重连失败"))
             }
         }
     }
@@ -375,13 +415,14 @@ final class ServerMount: ObservableObject, Identifiable {
             } else {
                 self.prepareTransport()
                 let ok = self.doMount()
+                let failure = self.mountFailureMessage
                 self.publish {
                     self.mounted = ok
                     self.localOK = ok
                     self.message = ok
                         ? L(self.isSMB ? "SMB 已挂载" : "已挂载")
-                        : L(self.isSMB ? "SMB 挂载失败：检查共享名、账号密码与 NAS 的 SMB 设置"
-                                       : "挂载失败")
+                        : (failure ?? L(self.isSMB ? "SMB 挂载失败：检查共享名、账号密码与 NAS 的 SMB 设置"
+                                                   : "挂载失败"))
                 }
             }
         }
@@ -581,6 +622,7 @@ final class ServerMount: ObservableObject, Identifiable {
 
     @discardableResult
     private func doMount() -> Bool {
+        mountFailureMessage = nil
         // 已挂载时同样要求有界可读性检查，避免卡死的 smbfs 被误判为就绪
         if isVolumeMounted() {
             if isSMB && !isMountReadable() {
@@ -616,13 +658,18 @@ final class ServerMount: ObservableObject, Identifiable {
     /// 子进程 argv 与环境变量中没有任何密码，不使用未证实有效的 NSMB_CONF。
     private func doSMBMount() -> Bool {
         let keychainResult = SMBKeychain.readResult(for: remoteName)
-        let decision = ProtocolLogic.credentialDecision(from: keychainResult)
+        let decision = ProtocolLogic.credentialDecision(
+            from: keychainResult,
+            credentialPending: profile.smbCredentialPending
+        )
         let password: String
         let hasPassword: Bool
         switch decision {
         case .readFailed:
-            appendLog("SMB 挂载：读取钥匙串凭据失败，拒绝静默降级为 guest")
-            publish { self.message = L("读取 SMB 凭据失败，请重新输入密码并保存") }
+            let msg = L("读取 SMB 凭据失败，请重新输入密码并保存")
+            mountFailureMessage = msg
+            appendLog("SMB 挂载：读取钥匙串凭据失败或凭据待保存，拒绝静默降级为 guest")
+            publish { self.message = msg }
             return false
         case .useGuest:
             appendLog("SMB 挂载：未设置已保存凭据，尝试 guest/匿名挂载")
@@ -634,8 +681,10 @@ final class ServerMount: ObservableObject, Identifiable {
         }
         if hasPassword {
             guard writeSMBRcfileWithPassword(password) else {
+                let msg = L("读取 SMB 凭据失败，请重新输入密码并保存")
+                mountFailureMessage = msg
                 appendLog("SMB 凭据写入隔离 nsmb.conf 失败（权限校验未通过）")
-                publish { self.message = L("读取 SMB 凭据失败，请重新输入密码并保存") }
+                publish { self.message = msg }
                 return false
             }
         } else {
@@ -687,8 +736,10 @@ final class ServerMount: ObservableObject, Identifiable {
         try? pipe.fileHandleForWriting.close()
         let output = String(data: data, encoding: .utf8) ?? ""
         if !r {
+            let msg = L("SMB 挂载超时，已终止以避免 Finder 卡死")
+            mountFailureMessage = msg
             appendLog("mount_smbfs 超时，已终止（避免 Finder 卡死）")
-            publish { self.message = L("SMB 挂载超时，已终止以避免 Finder 卡死") }
+            publish { self.message = msg }
             return false
         }
         Thread.sleep(forTimeInterval: 0.3)
@@ -698,6 +749,7 @@ final class ServerMount: ObservableObject, Identifiable {
             appendLog("已挂载 \(mountPoint) (smbfs) source=\(source)")
         } else {
             let hint = Self.smbErrorHint(from: output, status: p.terminationStatus)
+            mountFailureMessage = L(hint)
             appendLog("mount_smbfs 失败，退出码 \(p.terminationStatus)")
             publish { self.message = L(hint) }
         }

@@ -8,6 +8,8 @@ final class AppModel: ObservableObject {
 
     /// 测试钩子：拦截真实挂载对象创建/启动，仅记录生命周期动作；生产环境为 nil。
     static var mountActivityForTesting: ((String, UUID) -> Void)?
+    /// 测试专用：覆盖 rclone 可执行路径，使隔离测试可验证真实挂载对象生命周期；生产环境为 nil。
+    static var rcloneURLOverrideForTesting: URL?
 
     @Published private(set) var mounts: [ServerMount] = []
 
@@ -30,7 +32,9 @@ final class AppModel: ObservableObject {
         return u
     }
 
-    var rcloneURL: URL? { Bundle.main.url(forResource: "rclone", withExtension: nil) }
+    var rcloneURL: URL? {
+        Self.rcloneURLOverrideForTesting ?? Bundle.main.url(forResource: "rclone", withExtension: nil)
+    }
 
     init() {
         logURL = Self.defaultLogURL()
@@ -118,7 +122,7 @@ final class AppModel: ObservableObject {
         _ = writeRcloneConf()
     }
 
-    private func startAll() {
+    func startAll() {
         for m in mounts { m.start() }
     }
 
@@ -184,16 +188,23 @@ final class AppModel: ObservableObject {
         var credentialStatus: SMBCredentialStatus = .saved
         if p.protocolType == .smb {
             if p.password.isEmpty {
-                // 无密码：仅保存配置，不写钥匙串、不覆盖原有凭据
+                // 无密码：仅保存配置，不写钥匙串、不覆盖原有凭据；
+                // 保留既有 smbCredentialPending：未修复的待保存条目不得因重复保存而降级为 guest
                 credentialStatus = .notProvided
             } else {
                 if !SMBKeychain.save(password: p.password, for: remoteName) {
-                    // 钥匙串失败：不清空表单密码、不写损坏凭据，但允许仅保存配置
+                    // 钥匙串失败：不清空表单密码、不写损坏凭据，但允许仅保存配置；
+                    // 持久化“凭据待保存”标记，下次启动 startAll/tick 也不会静默 guest 挂载
                     appendLog("SMB 凭据写入钥匙串失败：仅保存配置，凭据未写入")
                     credentialStatus = .failed
+                    p.smbCredentialPending = true
+                } else {
+                    p.smbCredentialPending = false
                 }
             }
             p.password = ""
+        } else {
+            p.smbCredentialPending = false
         }
         // 按 id 幂等更新：同一配置在钥匙串失败后重试时绝不重复追加条目
         if let idx = store.servers.firstIndex(where: { $0.id == p.id }) {
@@ -265,6 +276,11 @@ final class AppModel: ObservableObject {
             return status
         }
 
+        // 钥匙串写入失败：只保存配置与待保存标记，不创建/追加挂载对象，避免未启动对象被 tick/startAll 驱动为 guest
+        guard status != .failed else {
+            appendLog("添加服务器 \(p.displayName) 凭据未写入钥匙串，不创建挂载 credential=\(status.rawValue)")
+            return status
+        }
         let m = ServerMount(profile: p,
                             slug: slug,
                             remoteName: Self.remoteName(for: p.id),
@@ -272,10 +288,7 @@ final class AppModel: ObservableObject {
                             rcloneURL: rclone,
                             logURL: logURL)
         mounts.append(m)
-        // 钥匙串写入失败时仅保留配置与未启动的挂载对象，绝不静默 guest 挂载；重试保存后由 updateServer 启动
-        if status != .failed {
-            m.start()
-        }
+        m.start()
         appendLog("添加服务器 \(p.displayName) slug=\(slug) port=\(p.webdavPort) proto=\(p.protocolType.rawValue) credential=\(status.rawValue)")
         return status
     }

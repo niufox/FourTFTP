@@ -316,12 +316,15 @@ enum ProtocolLogic {
 
     /// 钥匙串读取结果到挂载/测试行为的统一判定：
     /// `notFound` 才是“未设置密码”可走 guest；`failed` 必须报错，绝不静默降级 guest。
-    static func credentialDecision(from result: SMBKeychainReadResult) -> SMBCredentialDecision {
+    /// `credentialPending` 表示用户曾提供密码但尚未成功写入钥匙串：此时 notFound 是写入失败或
+    /// 配置残留，不得当作“无密码”静默 guest 挂载。
+    static func credentialDecision(from result: SMBKeychainReadResult,
+                                   credentialPending: Bool = false) -> SMBCredentialDecision {
         switch result {
         case .found(let password):
             return password.isEmpty ? .useGuest : .usePassword(password)
         case .notFound:
-            return .useGuest
+            return credentialPending ? .readFailed : .useGuest
         case .failed:
             return .readFailed
         }

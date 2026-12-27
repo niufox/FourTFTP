@@ -20,6 +20,9 @@ struct ServerProfile: Codable, Identifiable, Equatable {
     var webdavPort: Int = 18099
     /// 是否启用自动挂载
     var enabled: Bool = true
+    /// SMB 凭据待保存：用户提供了密码但钥匙串写入失败。在成功保存密码前禁止 guest 静默挂载，
+    /// 且下次启动 startAll/tick 也不会把该条目降级为匿名 guest。
+    var smbCredentialPending: Bool = false
 
     init() {}
 
@@ -37,6 +40,7 @@ struct ServerProfile: Codable, Identifiable, Equatable {
         remotePath = try c.decodeIfPresent(String.self, forKey: .remotePath) ?? ""
         webdavPort = try c.decodeIfPresent(Int.self, forKey: .webdavPort) ?? 18099
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        smbCredentialPending = try c.decodeIfPresent(Bool.self, forKey: .smbCredentialPending) ?? false
     }
 
     var isValid: Bool {

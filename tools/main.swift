@@ -1140,6 +1140,195 @@ check(settingsSrc.contains("ProtocolLogic.canTestConnection("),
 check(settingsSrc.contains("executable: \"/sbin/umount\"") && !settingsSrc.contains("um.waitUntilExit()"),
       "P2 probeSMBAuth umount 使用有界超时进程，不再永久阻塞")
 
+// MARK: - 15. T4b：凭据失败/待保存绝不 silently guest（真实行为测试）
+
+func t4bPump(_ seconds: TimeInterval) {
+    let deadline = Date().addingTimeInterval(seconds)
+    while Date() < deadline {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+    }
+}
+func t4bWait(timeout: TimeInterval, _ condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if condition() { return true }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+    }
+    return condition()
+}
+func t4bMakeProfile(_ name: String, pending: Bool = false) -> ServerProfile {
+    var p = ServerProfile()
+    p.id = UUID()
+    p.name = name
+    p.host = "127.0.0.1"
+    p.port = 1
+    p.username = "u"
+    p.protocolType = .smb
+    p.smbShare = "NIU"
+    p.password = ""
+    p.smbCredentialPending = pending
+    return p
+}
+let t4bCredentialMessage = L("读取 SMB 凭据失败，请重新输入密码并保存")
+
+// 纯判定：凭据待保存时 notFound 绝不能降级 guest
+checkEqual(ProtocolLogic.credentialDecision(from: .notFound, credentialPending: true), .readFailed,
+           "T4b 凭据待保存 + 钥匙串 notFound 判定 readFailed，不静默 guest")
+checkEqual(ProtocolLogic.credentialDecision(from: .notFound, credentialPending: false), .useGuest,
+           "T4b 显式无密码（非待保存）+ notFound 仍允许 guest")
+checkEqual(ProtocolLogic.credentialDecision(from: .failed(errSecInteractionNotAllowed), credentialPending: true),
+           .readFailed, "T4b 凭据待保存 + 钥匙串读取失败判定 readFailed")
+
+let t4bOriginalRclone = AppModel.rcloneURLOverrideForTesting
+let t4bOriginalMountsRoot = ServerMount.mountsRootOverrideForTesting
+AppModel.rcloneURLOverrideForTesting = URL(fileURLWithPath: "/usr/bin/true")
+ServerMount.mountsRootOverrideForTesting = tmpRoot.appendingPathComponent("t4b-mounts").path
+AppModel.mountActivityForTesting = nil
+
+var t4bReads: [String] = []
+SMBKeychain.readOverride = { remoteName in
+    t4bReads.append(remoteName)
+    return .notFound
+}
+var t4bSaveAttempts: [(String, String)] = []
+var t4bSaveShouldFail = true
+SMBKeychain.saveOverride = { password, remoteName in
+    t4bSaveAttempts.append((password, remoteName))
+    return !t4bSaveShouldFail
+}
+
+// 1) addServer 钥匙串写入失败：不创建/追加未启动挂载对象，配置落盘但带待保存标记
+var t4bPendingProfile = t4bMakeProfile("T4bPendingSMB")
+t4bPendingProfile.password = "T4B_NEVER_WRITE"
+t4bSaveAttempts.removeAll()
+let t4bAddStatus = _runOnMainQueue { isolatedModel.addServer(t4bPendingProfile) }
+checkEqual(t4bAddStatus, .failed, "T4b addServer 钥匙串失败返回 .failed")
+check(isolatedModel.mounts.isEmpty, "T4b 钥匙串失败不 append 未启动 ServerMount（真实挂载对象路径）")
+checkEqual(t4bSaveAttempts.count, 1, "T4b addServer 尝试写入钥匙串 1 次")
+let t4bStoredPending = isolatedModel.store.servers.first(where: { $0.id == t4bPendingProfile.id })
+check(t4bStoredPending?.smbCredentialPending == true, "T4b 失败后配置持久化凭据待保存标记")
+let t4bConfigJSON = (try? String(contentsOf: tempConfigURL, encoding: .utf8)) ?? ""
+check(t4bConfigJSON.contains("\"smbCredentialPending\" : true"), "T4b 临时 config.json 写入待保存标记")
+check(!t4bConfigJSON.contains("T4B_NEVER_WRITE"), "T4b 待保存失败也不写明文密码")
+
+// 2) 模拟下次启动：重建 AppModel + startAll，待保存条目绝不 guest 挂载
+t4bReads.removeAll()
+let t4bRelaunched: AppModel = _runOnMainQueue {
+    AppModel(testSupportDir: testSupportDir, testLogURL: testLogURL)
+}
+checkEqual(t4bRelaunched.mounts.count, 1, "T4b 重启后从隔离配置构建待保存挂载对象")
+check(t4bRelaunched.mounts.first?.profile.smbCredentialPending == true,
+      "T4b 重启解码保留凭据待保存标记")
+_runOnMainQueue { t4bRelaunched.startAll() }
+_ = t4bWait(timeout: 1.0) {
+    t4bRelaunched.mounts.first?.message == t4bCredentialMessage
+}
+check(t4bRelaunched.mounts.first?.started == false, "T4b 待保存条目 startAll 不置为已启动")
+check(t4bRelaunched.mounts.first?.mounted == false, "T4b 待保存条目 startAll 不挂载")
+checkEqual(t4bRelaunched.mounts.first?.message, t4bCredentialMessage,
+           "T4b startAll 跳过待保存凭据并给出凭据错误提示")
+check(t4bReads.isEmpty, "T4b startAll 在待保存时不读钥匙串（无 guest 挂载尝试）")
+let t4bRelaunchLog = (try? String(contentsOf: testLogURL, encoding: .utf8)) ?? ""
+check(t4bRelaunchLog.contains("启动跳过：SMB 凭据尚未成功保存到钥匙串，拒绝静默 guest 挂载"),
+      "T4b startAll 跳过路径写入可审计日志")
+
+// 3) 重试保存成功：清除待保存标记，允许真正走凭据判定（此处读取失败仍拒绝 guest）
+t4bSaveShouldFail = false
+var t4bRetryProfile = t4bPendingProfile
+t4bRetryProfile.password = "T4B_SECOND_TRY"
+t4bReads.removeAll()
+SMBKeychain.readOverride = { remoteName in
+    t4bReads.append(remoteName)
+    return .failed(errSecInteractionNotAllowed)
+}
+let t4bRetryStatus = _runOnMainQueue { t4bRelaunched.updateServer(t4bRetryProfile) }
+checkEqual(t4bRetryStatus, .saved, "T4b 钥匙串恢复后重试保存成功")
+check(t4bRelaunched.store.servers.first(where: { $0.id == t4bPendingProfile.id })?.smbCredentialPending == false,
+      "T4b 重试成功清除凭据待保存标记")
+let t4bRetryRemote = AppModel.remoteName(for: t4bPendingProfile.id)
+_ = t4bWait(timeout: 3.0) {
+    t4bReads.contains(t4bRetryRemote) && t4bRelaunched.mounts.first?.message == t4bCredentialMessage
+}
+t4bPump(0.2)
+check(t4bRelaunched.mounts.first?.started == true, "T4b 重试成功才允许启动挂载")
+check(t4bReads.contains(t4bRetryRemote),
+      "T4b 重试成功启动后读取钥匙串，但读取失败仍拒绝 guest")
+check(t4bRelaunched.mounts.first?.mounted == false, "T4b 钥匙串读取失败期间不挂载")
+checkEqual(t4bRelaunched.mounts.first?.message, t4bCredentialMessage,
+           "T4b 重试后读取失败提示不被 apply 通用文案覆盖")
+
+// 4) 未启动对象 tick 守卫：真实执行 tick，不探测不写日志不读钥匙串
+let t4bTickLog = tmpRoot.appendingPathComponent("t4b-tick.log")
+let t4bUnstartedProfile = t4bMakeProfile("T4bTickUnstarted")
+let t4bUnstarted = ServerMount(
+    profile: t4bUnstartedProfile,
+    slug: "t4b-unstarted",
+    remoteName: AppModel.remoteName(for: t4bUnstartedProfile.id),
+    confURL: AppStore.rcloneConfURL,
+    rcloneURL: URL(fileURLWithPath: "/usr/bin/true"),
+    logURL: t4bTickLog
+)
+t4bReads.removeAll()
+t4bUnstarted.tick()
+Thread.sleep(forTimeInterval: 0.4)
+t4bPump(0.1)
+let t4bTickLogContent = (try? String(contentsOf: t4bTickLog, encoding: .utf8)) ?? ""
+check(t4bTickLogContent.isEmpty, "T4b 未启动 ServerMount.tick 直接跳过，不探测服务器")
+check(t4bReads.isEmpty, "T4b 未启动 ServerMount.tick 不读钥匙串，不触发 remount/guest")
+
+// 5) 待保存对象直接 start()：同步拒绝，不写隔离 nsmb.conf、不读钥匙串、不启动 mount_smbfs
+let t4bPendingLog = tmpRoot.appendingPathComponent("t4b-pending.log")
+let t4bPendingMountProfile = t4bMakeProfile("T4bPendingDirect", pending: true)
+let t4bPendingMount = ServerMount(
+    profile: t4bPendingMountProfile,
+    slug: "t4b-pending",
+    remoteName: AppModel.remoteName(for: t4bPendingMountProfile.id),
+    confURL: AppStore.rcloneConfURL,
+    rcloneURL: URL(fileURLWithPath: "/usr/bin/true"),
+    logURL: t4bPendingLog
+)
+t4bReads.removeAll()
+t4bPendingMount.start()
+check(t4bPendingMount.started == false, "T4b 待保存凭据 start() 不标记 started")
+check(t4bReads.isEmpty, "T4b 待保存凭据 start() 不读取钥匙串、不触发 guest 挂载")
+t4bPump(0.15)
+checkEqual(t4bPendingMount.message, t4bCredentialMessage, "T4b 待保存凭据 start() 给出凭据错误提示")
+let t4bPendingLogContent = (try? String(contentsOf: t4bPendingLog, encoding: .utf8)) ?? ""
+check(t4bPendingLogContent.contains("启动跳过"), "T4b 待保存凭据 start() 记录跳过日志")
+
+// 6) P1.2 readFailed 提示保持：start() 真实走 doMount/doSMBMount 读取钥匙串失败后不被通用文案覆盖
+let t4bFailLog = tmpRoot.appendingPathComponent("t4b-read-failed.log")
+let t4bFailProfile = t4bMakeProfile("T4bReadFailed")
+let t4bFailMount = ServerMount(
+    profile: t4bFailProfile,
+    slug: "t4b-read-failed",
+    remoteName: AppModel.remoteName(for: t4bFailProfile.id),
+    confURL: AppStore.rcloneConfURL,
+    rcloneURL: URL(fileURLWithPath: "/usr/bin/true"),
+    logURL: t4bFailLog
+)
+t4bReads.removeAll()
+SMBKeychain.readOverride = { remoteName in
+    t4bReads.append(remoteName)
+    return .failed(errSecInteractionNotAllowed)
+}
+t4bFailMount.start()
+let t4bMessageKept = t4bWait(timeout: 3.0) {
+    t4bFailMount.message == t4bCredentialMessage
+}
+check(t4bMessageKept, "T4b P1.2 钥匙串读取失败提示不被 start 通用失败文案覆盖")
+t4bPump(0.2)
+checkEqual(t4bFailMount.message, t4bCredentialMessage,
+           "T4b P1.2 最终提示仍为读取凭据失败")
+check(t4bFailMount.mounted == false, "T4b P1.2 readFailed 不挂载")
+check(t4bReads == [AppModel.remoteName(for: t4bFailProfile.id)], "T4b P1.2 readFailed 只读取一次钥匙串即拒绝")
+
+// 清理本段测试产生的挂载对象状态（不触碰真实配置/挂载）
+t4bRelaunched.mounts.forEach { $0.stopEverything(unmount: false) }
+t4bPump(0.2)
+AppModel.rcloneURLOverrideForTesting = t4bOriginalRclone
+ServerMount.mountsRootOverrideForTesting = t4bOriginalMountsRoot
+
 // MARK: - 收尾：恢复测试钩子、清理临时目录、断言真实配置未变
 
 SMBKeychain.saveOverride = t3dOrigSaveOverride
