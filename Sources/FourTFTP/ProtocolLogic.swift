@@ -50,6 +50,13 @@ enum SMBTickDecision: Equatable {
     case transportFailed
 }
 
+/// mount_smbfs 退出后的判定：退出码 0 但卷尚未就绪时属于“待确认”，不得误报为 mount_smbfs 失败。
+enum SMBPostMountOutcome: Equatable {
+    case mounted
+    case pendingAfterSuccess
+    case failed
+}
+
 /// 连接测试对共享名的处理决定
 enum SMBTestShareResolution: Equatable {
     case verified(selected: String, autoSelected: Bool)
@@ -335,6 +342,12 @@ enum ProtocolLogic {
         guard transportReady else { return .transportFailed }
         if isMounted && isReadable { return .healthyMounted }
         return .remount
+    }
+
+    /// mount_smbfs 退出后判定：就绪即成功；未就绪但退出码为 0 视为待周期确认，不误记为失败。
+    static func smbPostMountOutcome(exitStatus: Int32, ready: Bool) -> SMBPostMountOutcome {
+        if ready { return .mounted }
+        return exitStatus == 0 ? .pendingAfterSuccess : .failed
     }
 
     /// 连接测试的共享名解析：区分自动发现成功、手填共享不在列表需认证探测、以及未验证失败。

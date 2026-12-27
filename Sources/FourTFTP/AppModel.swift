@@ -459,22 +459,8 @@ final class AppModel: ObservableObject {
     }
 
     func appendLog(_ s: String) {
-        let line = "[\(ISO8601DateFormatter().string(from: Date()))] \(s)\n"
-        let data = Data(line.utf8)
-        let path = logURL.path
-        // 启动清理与并发挂载线程可能同时写日志：O_APPEND 单 write 避免 seekToEndOfFile 竞态丢行
-        let fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
-        guard fd >= 0 else { return }
-        defer { _ = close(fd) }
-        data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            var offset = 0
-            while offset < raw.count {
-                let n = write(fd, base.advanced(by: offset), raw.count - offset)
-                if n <= 0 { break }
-                offset += n
-            }
-        }
+        // 启动清理与并发挂载线程/多进程可能同时写日志：AppLog 以串行队列 + flock + O_APPEND 单行原子写
+        AppLog.append(AppLog.line(s), to: logURL)
     }
 
     // MARK: - 开机自启

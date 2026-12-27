@@ -10,6 +10,7 @@ trap 'rm -f "$BIN"' EXIT
 # 注意：Swift 多文件编译中只有 main.swift 允许顶层执行语句
 swiftc \
     Sources/FourTFTP/ProtocolLogic.swift \
+    Sources/FourTFTP/AppLog.swift \
     Sources/FourTFTP/AppConfig.swift \
     Sources/FourTFTP/Localization.swift \
     Sources/FourTFTP/SMBKeychain.swift \

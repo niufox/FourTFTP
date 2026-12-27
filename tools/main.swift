@@ -24,6 +24,18 @@ func checkEqual<T: Equatable>(_ a: T, _ b: T, _ name: String) {
     check(a == b, "\(name)  (got: \(a), want: \(b))")
 }
 
+// T4d 并发日志测试工作进程：真实多进程同时向同一日志文件追加整行
+if CommandLine.arguments.count >= 5, CommandLine.arguments[1] == "--append-log-worker" {
+    let path = CommandLine.arguments[2]
+    let tag = CommandLine.arguments[3]
+    let count = Int(CommandLine.arguments[4]) ?? 0
+    let url = URL(fileURLWithPath: path)
+    for i in 0..<count {
+        AppLog.append(AppLog.line("并发日志校验-\(tag)-第\(i)行-中文完整", slug: tag), to: url)
+    }
+    exit(0)
+}
+
 // P0: 记录用户真实 config.json 的只读快照；测试结束断言字节完全不变（测试自身必须使用隔离临时目录）
 let realUserConfigURL = FileManager.default
     .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -592,8 +604,12 @@ check(appModelSrc.contains("ServerMount.cleanOrphanSMBMounts(\n            confi
       "P0 显式传入配置 slug，避免 AppModel.shared 重入")
 check(appModelSrc.contains("private func uniqueSlug(_ base: String, used: inout Set<String>) -> String {\n        ProtocolLogic.uniqueSlug(base, used: &used)"),
       "P1 挂载名唯一化与孤儿清理共用 ProtocolLogic 规则")
-check(appModelSrc.contains("O_WRONLY | O_CREAT | O_APPEND"), "P1 应用日志使用 O_APPEND 原子追加，避免并发丢行")
-check(smbMountSrc.contains("O_WRONLY | O_CREAT | O_APPEND"), "P1 挂载日志使用 O_APPEND 原子追加")
+let appLogSrc = (try? String(contentsOfFile: "Sources/FourTFTP/AppLog.swift", encoding: .utf8)) ?? ""
+check(appLogSrc.contains("O_WRONLY | O_CREAT | O_APPEND"), "P1 应用日志使用 O_APPEND 原子追加，避免并发丢行")
+check(appLogSrc.contains("flock(fd, LOCK_EX)"), "T4d 日志追加跨进程 flock 互斥，避免并发写交错/丢前缀")
+check(appLogSrc.contains("DispatchQueue(label: \"com.fourtftp.applog.write\")"), "T4d 同进程日志追加经串行队列串行化")
+check(appModelSrc.contains("AppLog.append(AppLog.line(s), to: logURL)"), "T4d AppModel 日志统一走原子追加")
+check(smbMountSrc.contains("AppLog.append(AppLog.line(s, slug: slug), to: logURL)"), "T4d 挂载日志统一走原子追加")
 check(appModelSrc.contains("for m in mounts { m.terminateChildren() }\n        BoundedProcess.killAll()"),
       "P1-7 AppModel.terminateChildren 只调一次 killAll")
 check(appModelSrc.contains("p.arguments = [\"obscure\", \"-\"]"), "P1-8 rclone obscure 使用 stdin")
@@ -1328,6 +1344,152 @@ t4bRelaunched.mounts.forEach { $0.stopEverything(unmount: false) }
 t4bPump(0.2)
 AppModel.rcloneURLOverrideForTesting = t4bOriginalRclone
 ServerMount.mountsRootOverrideForTesting = t4bOriginalMountsRoot
+
+// MARK: - 16. T4d：挂载后检查不误报 + 健康挂载补建桌面软链 + 并发日志整行完整
+
+// mount_smbfs 退出码 0 但卷尚未就绪：判定为待确认而非失败
+checkEqual(ProtocolLogic.smbPostMountOutcome(exitStatus: 0, ready: true), .mounted,
+           "T4d mount_smbfs 退出码 0 且就绪判定挂载成功")
+checkEqual(ProtocolLogic.smbPostMountOutcome(exitStatus: 0, ready: false), .pendingAfterSuccess,
+           "T4d mount_smbfs 退出码 0 但尚未就绪不误记为失败")
+checkEqual(ProtocolLogic.smbPostMountOutcome(exitStatus: 1, ready: false), .failed,
+           "T4d mount_smbfs 非 0 退出且未就绪判定失败")
+checkEqual(ProtocolLogic.smbPostMountOutcome(exitStatus: 1, ready: true), .mounted,
+           "T4d 卷已就绪时不受退出码干扰")
+check(smbMountSrc.contains("waitForSMBMountReady(timeout: Self.smbMountReadyTimeout)"),
+      "T4d 挂载后检查使用有界就绪轮询窗口")
+check(smbMountSrc.contains("private func waitForSMBMountReady(timeout: TimeInterval) -> Bool"),
+      "T4d 提供有界 waitForSMBMountReady 重试")
+check(!smbMountSrc.contains("Thread.sleep(forTimeInterval: 0.3)\n        let ok = isVolumeMounted()"),
+      "T4d 移除固定 0.3s 后单次检查导致刚挂载误判")
+check(smbMountSrc.contains("mount_smbfs 退出码 0，挂载点在"),
+      "T4d 退出码 0 未就绪时输出可区分的待确认日志")
+let t4dHealthySlice: String = {
+    guard let after = smbMountSrc.range(of: "case .healthyMounted:") else { return "" }
+    let rest = smbMountSrc[after.upperBound...]
+    let end = rest.range(of: "case .remount:")?.lowerBound ?? rest.endIndex
+    return String(rest[..<end])
+}()
+check(t4dHealthySlice.contains("ensureDesktopAliasIfNeeded()"),
+      "T4d healthyMounted 分支补建/确保桌面软链")
+check(smbMountSrc.contains("func ensureDesktopAliasIfNeeded()"),
+      "T4d 桌面软链确保逻辑统一为 ensureDesktopAliasIfNeeded")
+
+// 行为：健康挂载分支的软链补建逻辑（临时 Desktop + 临时 Mounts，不触碰真实桌面）
+let t4dOrigDesktopRoot = ServerMount.desktopRootOverrideForTesting
+let t4dOrigMountsRoot = ServerMount.mountsRootOverrideForTesting
+let t4dDesktopRoot = tmpRoot.appendingPathComponent("t4d-desktop", isDirectory: true)
+let t4dMountsRoot = tmpRoot.appendingPathComponent("t4d-mounts", isDirectory: true)
+let t4dMountDir = t4dMountsRoot.appendingPathComponent("T4dNAS", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4dDesktopRoot, withIntermediateDirectories: true)
+try? FileManager.default.createDirectory(at: t4dMountDir, withIntermediateDirectories: true)
+ServerMount.desktopRootOverrideForTesting = t4dDesktopRoot.path
+ServerMount.mountsRootOverrideForTesting = t4dMountsRoot.path
+
+var t4dProfile = ServerProfile()
+t4dProfile.id = UUID()
+t4dProfile.name = "T4d健康挂载"
+t4dProfile.host = "192.168.10.100"
+t4dProfile.port = 445
+t4dProfile.protocolType = .smb
+t4dProfile.smbShare = "NIU"
+t4dProfile.username = "u"
+t4dProfile.remotePath = ""
+let t4dMount = ServerMount(
+    profile: t4dProfile,
+    slug: "T4dNAS",
+    remoteName: "srv_t4d00001",
+    confURL: tmpRoot.appendingPathComponent("t4d-rclone.conf"),
+    rcloneURL: URL(fileURLWithPath: "/usr/bin/true"),
+    logURL: tmpRoot.appendingPathComponent("t4d-alias.log")
+)
+t4dMount.ensureDesktopAliasIfNeeded()
+let t4dAliasPath = t4dDesktopRoot.appendingPathComponent(t4dProfile.name).path
+checkEqual(try? FileManager.default.destinationOfSymbolicLink(atPath: t4dAliasPath),
+           t4dMountDir.path,
+           "T4d 健康挂载分支补建桌面软链并指向挂载点")
+
+// 软链被误删后再次健康 tick 可自愈
+try? FileManager.default.removeItem(atPath: t4dAliasPath)
+check(!FileManager.default.fileExists(atPath: t4dAliasPath), "T4d 测试前置：桌面软链已删除")
+t4dMount.ensureDesktopAliasIfNeeded()
+checkEqual(try? FileManager.default.destinationOfSymbolicLink(atPath: t4dAliasPath),
+           t4dMountDir.path,
+           "T4d 健康挂载分支在软链缺失后补建")
+
+// 软链指向错误目标时纠正
+try? FileManager.default.removeItem(atPath: t4dAliasPath)
+try? FileManager.default.createSymbolicLink(atPath: t4dAliasPath, withDestinationPath: "/tmp/wrong-target")
+t4dMount.ensureDesktopAliasIfNeeded()
+checkEqual(try? FileManager.default.destinationOfSymbolicLink(atPath: t4dAliasPath),
+           t4dMountDir.path,
+           "T4d 健康挂载分支纠正指向错误的桌面软链")
+
+ServerMount.desktopRootOverrideForTesting = t4dOrigDesktopRoot
+ServerMount.mountsRootOverrideForTesting = t4dOrigMountsRoot
+
+// 行为：多线程 + 多进程并发追加日志，单行完整不交错、不丢前缀
+let t4dLogURL = tmpRoot.appendingPathComponent("t4d-concurrent/app.log")
+let t4dWorkerCount = 3
+let t4dPerWorker = 30
+let t4dThreadCount = 4
+let t4dPerThread = 30
+let t4dTestBinary = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
+var t4dProcs: [Process] = []
+var t4dSpawnOK = true
+for w in 0..<t4dWorkerCount {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: t4dTestBinary)
+    p.arguments = ["--append-log-worker", t4dLogURL.path, "proc\(w)", "\(t4dPerWorker)"]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    do {
+        try p.run()
+        t4dProcs.append(p)
+    } catch {
+        t4dSpawnOK = false
+    }
+}
+let t4dGroup = DispatchGroup()
+for t in 0..<t4dThreadCount {
+    DispatchQueue.global(qos: .userInitiated).async(group: t4dGroup) {
+        for i in 0..<t4dPerThread {
+            AppLog.append(AppLog.line("并发日志校验-thread\(t)-第\(i)行-中文完整", slug: "thread\(t)"),
+                          to: t4dLogURL)
+        }
+    }
+}
+t4dGroup.wait()
+var t4dWorkersOK = t4dSpawnOK && t4dProcs.count == t4dWorkerCount
+for p in t4dProcs {
+    if !BoundedProcess.waitForExit(p, timeout: 15) { t4dWorkersOK = false }
+    if p.terminationStatus != 0 { t4dWorkersOK = false }
+}
+check(t4dWorkersOK, "T4d 并发日志工作进程全部成功退出")
+let t4dLogContent = (try? String(contentsOf: t4dLogURL, encoding: .utf8)) ?? ""
+let t4dLines = t4dLogContent.split(separator: "\n", omittingEmptySubsequences: false)
+    .filter { !$0.isEmpty }.map(String.init)
+let t4dExpectedTotal = t4dWorkerCount * t4dPerWorker + t4dThreadCount * t4dPerThread
+checkEqual(t4dLines.count, t4dExpectedTotal, "T4d 并发日志行数完整无丢失")
+var t4dLinesWellFormed = true
+var t4dPayloads = Set<String>()
+let t4dMarker = "并发日志校验-"
+for line in t4dLines {
+    if line.contains("\u{FFFD}") { t4dLinesWellFormed = false }
+    let parts = line.components(separatedBy: "] [")
+    if parts.count != 2 { t4dLinesWellFormed = false; continue }
+    if !parts[0].hasPrefix("[") { t4dLinesWellFormed = false; continue }
+    let rest = parts[1]
+    guard let close = rest.firstIndex(of: "]") else { t4dLinesWellFormed = false; continue }
+    let slug = String(rest[..<close])
+    let payload = String(rest[rest.index(after: close)...]).trimmingCharacters(in: .whitespaces)
+    if slug.isEmpty { t4dLinesWellFormed = false }
+    if !payload.hasPrefix("\(t4dMarker)\(slug)-第") { t4dLinesWellFormed = false }
+    if payload.contains("] [") { t4dLinesWellFormed = false }
+    t4dPayloads.insert(payload)
+}
+check(t4dLinesWellFormed, "T4d 并发日志每行前缀/slug/正文完整，无交错无乱码")
+checkEqual(t4dPayloads.count, t4dExpectedTotal, "T4d 并发日志每行正文唯一完整（无合并/覆盖）")
 
 // MARK: - 收尾：恢复测试钩子、清理临时目录、断言真实配置未变
 

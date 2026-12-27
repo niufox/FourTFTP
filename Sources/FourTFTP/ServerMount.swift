@@ -61,6 +61,8 @@ final class ServerMount: ObservableObject, Identifiable {
 
     /// 测试专用：覆盖挂载根目录，避免隔离测试在真实 ~/Mounts 下建目录；生产环境为 nil。
     static var mountsRootOverrideForTesting: String?
+    /// 测试专用：覆盖桌面目录，避免隔离测试在真实 ~/Desktop 下建/删软链；生产环境为 nil。
+    static var desktopRootOverrideForTesting: String?
 
     /// 所有卷统一挂在 ~/Mounts 下（普通用户有写权限，挂载不需要 root）
     static var mountsRoot: String {
@@ -69,8 +71,18 @@ final class ServerMount: ObservableObject, Identifiable {
             .appendingPathComponent("Mounts").path
     }
 
+    static var desktopRoot: URL {
+        if let override = desktopRootOverrideForTesting {
+            return URL(fileURLWithPath: override, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")
+    }
+
     static let expectedFSTypes: Set<String> = ["webdav", "smbfs"]
     private static let smbMountTimeout: TimeInterval = 20
+    /// mount_smbfs 退出码 0 后等待卷出现且可读的有界窗口：刚挂载时首次目录枚举可能超时，不能立即误判失败
+    static let smbMountReadyTimeout: TimeInterval = 8
+    private static let smbMountReadyPollInterval: TimeInterval = 0.25
     /// 凭据擦除超时兜底：认证/挂载始终未完成或 mount_smbfs 成为孤儿进程时的最长明文驻留时间
     private static let smbPasswordTimeout: TimeInterval = 10
 
@@ -104,8 +116,7 @@ final class ServerMount: ObservableObject, Identifiable {
 
     /// 桌面快捷方式指向挂载点；SMB 有子目录时指向挂载点下的子目录软链
     var desktopAlias: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Desktop/\(profile.displayName)")
+        Self.desktopRoot.appendingPathComponent(profile.displayName)
     }
 
     /// SMB 子目录软链的位置：位于挂载点内部，挂载/卸载与别名清理保持一致
@@ -315,6 +326,8 @@ final class ServerMount: ObservableObject, Identifiable {
                 self.publish { self.localOK = transportReady }
                 switch decision {
                 case .healthyMounted:
+                    // 卷已健康挂载时兜底补建桌面软链（首次挂载检查超时 / 桌面软链被误删后由 tick 自愈）
+                    self.ensureDesktopAliasIfNeeded()
                     self.publish {
                         self.mounted = true
                         self.message = L("正常")
@@ -356,6 +369,7 @@ final class ServerMount: ObservableObject, Identifiable {
                             : L("自动挂载失败")
                     }
                 } else {
+                    self.ensureDesktopAliasIfNeeded()
                     self.publish {
                         self.mounted = true
                         self.message = L("正常")
@@ -548,11 +562,14 @@ final class ServerMount: ObservableObject, Identifiable {
         )
         p.environment = BoundedProcess.cleanEnvironment()
 
-        let fh = try? FileHandle(forWritingTo: logURL)
-        if let fh = fh {
-            fh.seekToEndOfFile()
-            p.standardOutput = fh
-            p.standardError = fh
+        // 子进程日志同样使用 O_APPEND，避免 seekToEndOfFile 产生的陈旧文件偏移覆盖 App 日志行
+        var fh: FileHandle?
+        let logFD = open(logURL.path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+        if logFD >= 0 {
+            let handle = FileHandle(fileDescriptor: logFD, closeOnDealloc: true)
+            fh = handle
+            p.standardOutput = handle
+            p.standardError = handle
         }
         do {
             try p.run()
@@ -629,7 +646,7 @@ final class ServerMount: ObservableObject, Identifiable {
                 appendLog("挂载点已存在但不可读，先强制卸载")
                 performUmount()
             } else {
-                makeDesktopAlias()
+                ensureDesktopAliasIfNeeded()
                 return true
             }
         }
@@ -742,18 +759,40 @@ final class ServerMount: ObservableObject, Identifiable {
             publish { self.message = msg }
             return false
         }
-        Thread.sleep(forTimeInterval: 0.3)
-        let ok = isVolumeMounted() && isMountReadable()
-        if ok {
-            makeDesktopAlias()
+        let exitStatus = p.terminationStatus
+        // mount_smbfs 退出码 0 时卷在刚挂载瞬间可能尚未出现在检查窗口内或首次目录枚举超时：
+        // 有界轮询等待就绪，避免把成功命令误记为“mount_smbfs 失败，退出码 0”。
+        let ready = exitStatus == 0
+            ? waitForSMBMountReady(timeout: Self.smbMountReadyTimeout)
+            : (isVolumeMounted() && isMountReadable())
+        switch ProtocolLogic.smbPostMountOutcome(exitStatus: exitStatus, ready: ready) {
+        case .mounted:
+            ensureDesktopAliasIfNeeded()
             appendLog("已挂载 \(mountPoint) (smbfs) source=\(source)")
-        } else {
-            let hint = Self.smbErrorHint(from: output, status: p.terminationStatus)
+            return true
+        case .pendingAfterSuccess:
+            let msg = L("SMB 挂载尚未就绪，稍后自动重试")
+            mountFailureMessage = msg
+            appendLog("mount_smbfs 退出码 0，挂载点在 \(Int(Self.smbMountReadyTimeout)) 秒内未就绪，交由周期检查确认")
+            publish { self.message = msg }
+            return false
+        case .failed:
+            let hint = Self.smbErrorHint(from: output, status: exitStatus)
             mountFailureMessage = L(hint)
-            appendLog("mount_smbfs 失败，退出码 \(p.terminationStatus)")
+            appendLog("mount_smbfs 失败，退出码 \(exitStatus)")
             publish { self.message = L(hint) }
+            return false
         }
-        return ok
+    }
+
+    /// mount_smbfs 成功退出后，在有界窗口内轮询 mount+readable；首次枚举超时不算失败，继续重试直到窗口结束。
+    private func waitForSMBMountReady(timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            if isVolumeMounted() && isMountReadable() { return true }
+            if Date() >= deadline { return false }
+            Thread.sleep(forTimeInterval: Self.smbMountReadyPollInterval)
+        }
     }
 
     /// 把 mount_smbfs 的 stderr 归类为可操作的中文原文键（三语由 L() 翻译）
@@ -802,7 +841,7 @@ final class ServerMount: ObservableObject, Identifiable {
         Thread.sleep(forTimeInterval: 0.6)
         let ok = isVolumeMounted() && isMountReadable()
         if ok {
-            makeDesktopAlias()
+            ensureDesktopAliasIfNeeded()
             appendLog("已挂载 \(mountPoint) (webdav)")
         } else {
             appendLog("mount_webdav 失败，退出码 \(p.terminationStatus)")
@@ -881,6 +920,23 @@ final class ServerMount: ObservableObject, Identifiable {
                                                     withDestinationURL: URL(fileURLWithPath: aliasTarget))
     }
 
+    /// 确保桌面软链存在且指向当前应有目标；仅缺失或指向错误时重建，避免健康 tick 每次抖动软链。
+    /// 首次挂载检查超时、健康挂载 tick、重复挂载路径统一走这里补建桌面软链。
+    func ensureDesktopAliasIfNeeded() {
+        let fm = FileManager.default
+        let expected = aliasTarget
+        if let dest = try? fm.destinationOfSymbolicLink(atPath: desktopAlias.path), dest == expected {
+            if isSMB, ProtocolLogic.cleanSMBAliasSubpath(profile.remotePath) != nil {
+                if fm.fileExists(atPath: expected) { return }
+                // 子目录软链缺失/悬空：重建子目录软链与桌面软链
+                makeDesktopAlias()
+                return
+            }
+            return
+        }
+        makeDesktopAlias()
+    }
+
     func removeDesktopAlias() {
         Self.removeAlias(at: desktopAlias)
     }
@@ -927,7 +983,7 @@ final class ServerMount: ObservableObject, Identifiable {
     }
 
     private static func removeDesktopAliasesPointing(to path: String) {
-        let desktop = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop")
+        let desktop = desktopRoot
         guard let entries = try? FileManager.default.contentsOfDirectory(atPath: desktop.path) else { return }
         for name in entries {
             let url = desktop.appendingPathComponent(name)
@@ -968,22 +1024,8 @@ final class ServerMount: ObservableObject, Identifiable {
     }
 
     private func appendLog(_ s: String) {
-        let line = "[\(ISO8601DateFormatter().string(from: Date()))] [\(slug)] \(s)\n"
-        let data = Data(line.utf8)
-        let path = logURL.path
-        // 多台 ServerMount 并发写日志：O_APPEND 单 write 避免 seekToEndOfFile 竞态丢行
-        let fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
-        guard fd >= 0 else { return }
-        defer { _ = close(fd) }
-        data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            var offset = 0
-            while offset < raw.count {
-                let n = write(fd, base.advanced(by: offset), raw.count - offset)
-                if n <= 0 { break }
-                offset += n
-            }
-        }
+        // 多台 ServerMount 并发写日志：AppLog 串行队列 + flock + O_APPEND 单行原子写，不丢前缀不交错
+        AppLog.append(AppLog.line(s, slug: slug), to: logURL)
     }
 
     /// 仅用于探测服务器网络可达性，不用于判断挂载或服务健康

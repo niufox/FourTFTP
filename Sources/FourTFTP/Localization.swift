@@ -185,6 +185,8 @@ final class L10n {
             "SMB service unavailable — check the NAS SMB switch and port",
         "SMB 未挂载，正在等待重试":
             "SMB not mounted — waiting to retry",
+        "SMB 挂载尚未就绪，稍后自动重试":
+            "SMB mount not ready yet — will retry automatically",
         "SMB 已挂载":
             "SMB mounted",
         "SMB 已自动挂载":
@@ -352,6 +354,8 @@ final class L10n {
             "Служба SMB недоступна — проверьте включённый SMB на NAS и порт",
         "SMB 未挂载，正在等待重试":
             "SMB не смонтировано — ожидание повторной попытки",
+        "SMB 挂载尚未就绪，稍后自动重试":
+            "Ресурс SMB ещё не готов — будет выполнена автоматическая повторная попытка",
         "SMB 已挂载":
             "SMB смонтировано",
         "SMB 已自动挂载":
