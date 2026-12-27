@@ -139,7 +139,12 @@ enum SMBKeychain {
         if status == errSecDuplicateItem {
             status = SecItemUpdate(base as CFDictionary, attrs as CFDictionary)
         }
-        return status == errSecSuccess
+        guard status == errSecSuccess else { return false }
+        // 由 App 自身重新写入 kSecAttrAccessible，使钥匙串 ACL 绑定到当前 App 签名；
+        // 避免由外部辅助进程写入的凭据在 ad-hoc 重签名后无法被当前 App 读取。
+        _ = SecItemUpdate(base as CFDictionary,
+                          [kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly] as CFDictionary)
+        return true
     }
 
     static func read(for remoteName: String) -> String? {

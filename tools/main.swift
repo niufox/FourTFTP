@@ -602,6 +602,10 @@ check(appModelSrc.contains("let configured = Set(store.servers"),
       "T3-P1-2 孤儿清理白名单来自当前配置")
 
 // T3 P1: 认证期密码行擦除与 0600 权限
+check(smbMountSrc.contains("guard isSMB || waitDaemon(timeout: 10) else"),
+      "T3b SMB 挂载不被 SFTP WebDAV 端口探测阻断")
+check(smbMountSrc.contains("guard !isSMB || writeSMBRcfile() else"),
+      "T3b SMB 挂载前确保隔离 nsmb.conf 就绪")
 check(smbMountSrc.contains("defer { scrubSMBPassword() }"),
       "T3-P1-1 doSMBMount 无论成功/失败/超时均擦除密码")
 check(smbMountSrc.contains("guard writeSMBRcfileWithPassword(password) else"),

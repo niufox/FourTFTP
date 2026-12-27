@@ -547,9 +547,16 @@ final class ServerMount: ObservableObject, Identifiable {
                 return true
             }
         }
-        guard waitDaemon(timeout: isSMB ? 0.1 : 10) else {
-            appendLog(isSMB ? "SMB 挂载跳过：凭据或 nsmb.conf 未就绪"
+        // SMB 不依赖本地 WebDAV 守护：直接检查隔离 HOME 的 nsmb.conf 是否已就绪。
+        // 注意不能调用 waitDaemon()：它对 SMB 等价于 isServiceHealthy()，在尚未挂载时必然为 false，
+        // 会把 doSMBMount() 永久挡在门外（历史缺陷：日志固定报“凭据或 nsmb.conf 未就绪”）。
+        guard isSMB || waitDaemon(timeout: 10) else {
+            appendLog(isSMB ? "SMB 挂载跳过：隔离 nsmb.conf 未就绪"
                             : "挂载跳过：本地 WebDAV 端口 10 秒内未就绪")
+            return false
+        }
+        guard !isSMB || writeSMBRcfile() else {
+            appendLog("SMB 挂载跳过：隔离 nsmb.conf 未就绪")
             return false
         }
         let fm = FileManager.default
