@@ -61,9 +61,27 @@ final class L10n {
         "SFTP 用于 SSH 服务器；SMB 用于 NAS / 家庭存储共享（默认端口 445，可自定义）。":
             "SFTP is for SSH servers; SMB is for NAS / home storage shares (port 445 by default, customizable).",
         "共享名": "Share name",
-        "在 NAS 管理 App 中查看，例如 share": "See your NAS management app, e.g. share",
+        "在 NAS 管理 App 中查看，例如 share": "Discovered automatically, or enter a share name manually",
         "共享名由 NAS 决定，不填会连不上；可在后面填共享内子目录。":
-            "The share name is set by your NAS; leaving it empty will fail to connect. You can add a subfolder below.",
+            "Click Discover to list shares anonymously, or type one manually. Add a subfolder below if needed.",
+        "发现共享": "Discover shares",
+        "发现中…": "Discovering…",
+        "自动发现共享失败：请先填写有效的 NAS 地址与端口":
+            "Share discovery failed — enter a valid NAS address and port first",
+        "自动发现共享超时：检查网络、NAS 的 SMB 开关与端口，或手填共享名":
+            "Share discovery timed out — check the network, NAS SMB switch and port, or enter a share name manually",
+        "自动发现共享被拒绝：NAS 关闭了 guest 匿名枚举，请在下方手填共享名或开启 guest 访问":
+            "Share discovery was denied — guest enumeration is off on the NAS; enter a share name below or enable guest access",
+        "自动发现共享：NAS 未返回可用的磁盘共享，请检查 NAS 共享设置或手填共享名":
+            "Share discovery found no disk shares — check the NAS share settings or enter a share name manually",
+        "自动发现共享失败：无法调用 smbutil，请检查系统工具或手填共享名":
+            "Share discovery failed — smbutil could not run; check system tools or enter a share name manually",
+        "✓ 发现 %d 个共享，已自动选择「%@」；可下拉切换或手填覆盖":
+            "✓ Found %d shares, selected \u{201C}%@\u{201D}; choose another from the list or type one manually",
+        "✓ 发现 %d 个共享，请从下拉列表选择；也可手填覆盖":
+            "✓ Found %d shares — pick one from the list, or type one manually",
+        "✓ 未填共享名，已自动选择「%@」；可下拉切换或手填覆盖":
+            "✓ Share name was empty — selected \u{201C}%@\u{201D} automatically; choose another or type one manually",
         "子目录": "Subfolder",
         "名称": "Name",
         "例如 4T 资料盘、办公室服务器": "e.g. 4T Data, Office Server",
@@ -139,10 +157,10 @@ final class L10n {
         "未挂载": "Not mounted",
 
         // SMB 原生挂载与错误提示
-        "SMB 共享名不能为空，请填写 NAS 上设置的共享名（例如 NIU）":
-            "SMB share name is required — enter the share configured on your NAS (e.g. NIU)",
-        "共享名不能是 IP 地址，请填写 NAS 上的共享名（例如 NIU），地址请填在「地址」栏":
-            "The share name cannot be an IP address — enter the NAS share name (e.g. NIU) and put the address in the Address field",
+        "SMB 共享名不能为空，请点击「发现共享」自动获取，或手填 NAS 上设置的共享名（例如 NIU）":
+            "SMB share name is required — click Discover shares or enter the share configured on your NAS (e.g. NIU)",
+        "共享名不能是 IP 地址，请点击「发现共享」自动获取，地址请填在「地址」栏":
+            "The share name cannot be an IP address — click Discover shares and put the address in the Address field",
         "共享名含非法字符（如 / \\ @ : 或 $），请只使用字母、数字、空格、._-() 或中文":
             "The share name contains invalid characters (/ \\ @ : or $) — use only letters, digits, spaces, ._-() or Chinese",
         "SMB 挂载失败：检查共享名、账号密码与 NAS 的 SMB 设置":
@@ -200,9 +218,27 @@ final class L10n {
         "SFTP 用于 SSH 服务器；SMB 用于 NAS / 家庭存储共享（默认端口 445，可自定义）。":
             "SFTP — для SSH-серверов; SMB — для общих ресурсов NAS / домашнего хранилища (порт 445 по умолчанию, можно изменить).",
         "共享名": "Имя ресурса",
-        "在 NAS 管理 App 中查看，例如 share": "См. приложение управления NAS, например share",
+        "在 NAS 管理 App 中查看，例如 share": "Определяется автоматически или введите имя вручную",
         "共享名由 NAS 决定，不填会连不上；可在后面填共享内子目录。":
-            "Имя ресурса задаётся на NAS; без него подключение не удастся. Подпапку можно указать ниже.",
+            "Нажмите «Найти ресурсы» для анонимного списка или введите имя вручную. Подпапку можно указать ниже.",
+        "发现共享": "Найти ресурсы",
+        "发现中…": "Поиск…",
+        "自动发现共享失败：请先填写有效的 NAS 地址与端口":
+            "Не удалось найти ресурсы — укажите корректные адрес и порт NAS",
+        "自动发现共享超时：检查网络、NAS 的 SMB 开关与端口，或手填共享名":
+            "Поиск ресурсов превысил время ожидания — проверьте сеть, SMB и порт NAS или введите имя вручную",
+        "自动发现共享被拒绝：NAS 关闭了 guest 匿名枚举，请在下方手填共享名或开启 guest 访问":
+            "Поиск ресурсов отклонён — на NAS отключён гостевой перечень; введите имя вручную или включите гостевой доступ",
+        "自动发现共享：NAS 未返回可用的磁盘共享，请检查 NAS 共享设置或手填共享名":
+            "Поиск не нашёл дисковых ресурсов — проверьте настройки общих папок NAS или введите имя вручную",
+        "自动发现共享失败：无法调用 smbutil，请检查系统工具或手填共享名":
+            "Не удалось запустить smbutil — проверьте системные утилиты или введите имя ресурса вручную",
+        "✓ 发现 %d 个共享，已自动选择「%@」；可下拉切换或手填覆盖":
+            "✓ Найдено %d ресурсов, выбран «%@»; можно выбрать другой или ввести имя вручную",
+        "✓ 发现 %d 个共享，请从下拉列表选择；也可手填覆盖":
+            "✓ Найдено %d ресурсов — выберите из списка или введите имя вручную",
+        "✓ 未填共享名，已自动选择「%@」；可下拉切换或手填覆盖":
+            "✓ Имя не было указано — автоматически выбран «%@»; можно выбрать другое или ввести вручную",
         "子目录": "Подпапка",
         "名称": "Имя",
         "例如 4T 资料盘、办公室服务器": "например 4T Данные, Офисный сервер",
@@ -278,10 +314,10 @@ final class L10n {
         "未挂载": "Не смонтировано",
 
         // SMB 原生挂载与错误提示
-        "SMB 共享名不能为空，请填写 NAS 上设置的共享名（例如 NIU）":
-            "Укажите имя общего ресурса SMB (например, NIU) в настройках NAS",
-        "共享名不能是 IP 地址，请填写 NAS 上的共享名（例如 NIU），地址请填在「地址」栏":
-            "Имя ресурса не может быть IP-адресом: укажите имя ресурса NAS (например, NIU), а адрес — в поле «Адрес»",
+        "SMB 共享名不能为空，请点击「发现共享」自动获取，或手填 NAS 上设置的共享名（例如 NIU）":
+            "Укажите имя общего ресурса SMB: нажмите «Найти ресурсы» или введите имя вручную (например, NIU)",
+        "共享名不能是 IP 地址，请点击「发现共享」自动获取，地址请填在「地址」栏":
+            "Имя ресурса не может быть IP-адресом: нажмите «Найти ресурсы», а адрес укажите в поле «Адрес»",
         "共享名含非法字符（如 / \\ @ : 或 $），请只使用字母、数字、空格、._-() 或中文":
             "Недопустимые символы в имени ресурса (/ \\ @ : или $): используйте буквы, цифры, пробелы, ._-() или кириллицу",
         "SMB 挂载失败：检查共享名、账号密码与 NAS 的 SMB 设置":

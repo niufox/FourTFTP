@@ -64,6 +64,9 @@ struct SettingsView: View {
     @State private var testing = false
     @State private var didInit = false
     @State private var langChoice: AppLang = L10n.shared.setting
+    /// 自动发现的共享名列表；下拉选择后仍可直接手填覆盖
+    @State private var discoveredShares: [String] = []
+    @State private var discoveringShares = false
 
     init(model: AppModel, startWithNew: Bool, onClose: @escaping () -> Void) {
         self.model = model
@@ -231,9 +234,25 @@ struct SettingsView: View {
                 if draft.protocolType == .smb {
                     GridRow {
                         label(L("共享名"))
-                        TextField(L("在 NAS 管理 App 中查看，例如 share"), text: $draft.smbShare)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 320)
+                        HStack(spacing: 6) {
+                            // 下拉选择自动发现的共享；手填内容不在列表中时保留手填值
+                            Picker("", selection: $draft.smbShare) {
+                                if !draft.smbShare.isEmpty && !discoveredShares.contains(draft.smbShare) {
+                                    Text(draft.smbShare).tag(draft.smbShare)
+                                }
+                                ForEach(discoveredShares, id: \.self) { share in
+                                    Text(share).tag(share)
+                                }
+                            }
+                            .labelsHidden()
+                            .pickerStyle(.menu)
+                            .frame(width: 180)
+                            TextField(L("在 NAS 管理 App 中查看，例如 share"), text: $draft.smbShare)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 130)
+                            Button(discoveringShares ? L("发现中…") : L("发现共享")) { discoverShares() }
+                                .disabled(discoveringShares || draft.host.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
                     }
                     GridRow {
                         label("")
@@ -328,15 +347,22 @@ struct SettingsView: View {
         return L("共享名由 NAS 决定，不填会连不上；可在后面填共享内子目录。")
     }
 
+    /// 允许保存：SMB 未手填共享名时也可保存，连接时会先自动发现
     private var canSave: Bool {
         var p = draft
         p.name = p.name.trimmingCharacters(in: .whitespaces)
         p.smbShare = p.smbShare.trimmingCharacters(in: .whitespacesAndNewlines)
+        if p.protocolType == .smb && p.smbShare.isEmpty {
+            return !p.host.trimmingCharacters(in: .whitespaces).isEmpty
+                && p.port > 0 && p.port < 65536
+                && !p.username.trimmingCharacters(in: .whitespaces).isEmpty
+        }
         return p.isValid
     }
 
     private var canTest: Bool {
-        !draft.host.trimmingCharacters(in: .whitespaces).isEmpty && shareIssue == nil
+        !draft.host.trimmingCharacters(in: .whitespaces).isEmpty
+            && (draft.protocolType != .smb || shareIssue == nil)
     }
 
     // MARK: 动作
@@ -346,6 +372,7 @@ struct SettingsView: View {
         draft = m.profile
         // SMB 密码由钥匙串管理，表单留空表示沿用已保存凭据；SFTP 保持原有行为
         if draft.protocolType == .smb { draft.password = "" }
+        discoveredShares = []
         editingExisting = true
         testResult = ""
     }
@@ -355,6 +382,7 @@ struct SettingsView: View {
         p.protocolType = .sftp
         p.port = ProtocolLogic.defaultPort(for: .sftp)
         draft = p
+        discoveredShares = []
         editingExisting = false
         testResult = ""
     }
@@ -362,6 +390,7 @@ struct SettingsView: View {
     /// 切换协议时把端口切到该协议的默认值，方便直接填写
     private func applyProtocolDefaults(_ proto: ServerProtocol) {
         draft.port = ProtocolLogic.defaultPort(for: proto)
+        discoveredShares = []
         testResult = ""
     }
 
@@ -376,7 +405,21 @@ struct SettingsView: View {
         if p.protocolType == .smb && p.password.isEmpty && editingExisting {
             p.password = SMBKeychain.read(for: AppModel.remoteName(for: p.id)) ?? ""
         }
-
+        // SMB 未填共享名时自动发现并选取第一个可用 Disk 共享；失败给出三语可操作错误
+        if p.protocolType == .smb && ProtocolLogic.validateSMBShare(p.smbShare) == .empty {
+            let found = SMBShareDiscovery.discover(host: p.host, port: p.port)
+            if let issue = found.issue {
+                testResult = "✗ " + L(issue.messageKey)
+                return
+            }
+            discoveredShares = found.shares
+            guard let first = found.shares.first else {
+                testResult = "✗ " + L(SMBShareDiscoveryIssue.noDiskShares.messageKey)
+                return
+            }
+            p.smbShare = first
+            draft.smbShare = first
+        }
         let ok = editingExisting ? model.updateServer(p) : model.addServer(p)
         if !ok {
             // 钥匙串写入失败：阻断保存、保留表单密码、显示三语错误
@@ -420,14 +463,63 @@ struct SettingsView: View {
         }
     }
 
+    /// 匿名枚举 NAS 上的 Disk 共享，填充下拉列表；空共享名时自动选第一个可用项
+    private func discoverShares(autoSelect: Bool = true, completion: (() -> Void)? = nil) {
+        discoveringShares = true
+        let h = draft.host.trimmingCharacters(in: .whitespaces)
+        let p = draft.port
+        let currentManualShare = draft.smbShare.trimmingCharacters(in: .whitespacesAndNewlines)
+        DispatchQueue.global().async {
+            let result = SMBShareDiscovery.discover(host: h, port: p)
+            DispatchQueue.main.async {
+                self.discoveringShares = false
+                if let issue = result.issue {
+                    self.testResult = "✗ " + L(issue.messageKey)
+                    self.testing = false
+                    completion?()
+                    return
+                }
+                self.discoveredShares = result.shares
+                if autoSelect {
+                    if currentManualShare.isEmpty {
+                        // 未填共享名：自动选第一个可用 Disk 共享
+                        if let first = result.shares.first {
+                            self.draft.smbShare = first
+                            self.testResult = LF("✓ 发现 %d 个共享，已自动选择「%@」；可下拉切换或手填覆盖",
+                                                 result.shares.count, first)
+                        } else {
+                            self.testResult = "✗ " + L(SMBShareDiscoveryIssue.noDiskShares.messageKey)
+                        }
+                    } else if result.shares.contains(currentManualShare) {
+                        self.testResult = LF("✓ 发现 %d 个共享，已自动选择「%@」；可下拉切换或手填覆盖",
+                                             result.shares.count, currentManualShare)
+                    } else {
+                        // 手填覆盖了发现列表：保留手填，不静默改写
+                        self.testResult = LF("✓ 发现 %d 个共享，请从下拉列表选择；也可手填覆盖", result.shares.count)
+                    }
+                } else {
+                    self.testResult = LF("✓ 发现 %d 个共享，请从下拉列表选择；也可手填覆盖", result.shares.count)
+                }
+                self.testing = false
+                completion?()
+            }
+        }
+    }
+
     private func testConnection() {
         testing = true
         testResult = ""
         let h = draft.host.trimmingCharacters(in: .whitespaces)
         let p = draft.port
         let proto = draft.protocolType
+        let share = draft.smbShare.trimmingCharacters(in: .whitespacesAndNewlines)
         DispatchQueue.global().async {
             let ok = Self.probe(h, p)
+            if proto == .smb && ok && ProtocolLogic.validateSMBShare(share) == .empty {
+                // 未填共享名时自动拉取列表并提示/自动选第一个可用 Disk 共享
+                DispatchQueue.main.async { self.discoverShares(autoSelect: true) }
+                return
+            }
             DispatchQueue.main.async {
                 testing = false
                 testResult = ok ? L("✓ 端口可达") : L(proto == .smb

@@ -10,9 +10,28 @@ enum SMBShareIssue: String, Equatable {
     /// 中文原文键，由 L10n 翻译成当前语言
     var messageKey: String {
         switch self {
-        case .empty: return "SMB 共享名不能为空，请填写 NAS 上设置的共享名（例如 NIU）"
-        case .looksLikeIP: return "共享名不能是 IP 地址，请填写 NAS 上的共享名（例如 NIU），地址请填在「地址」栏"
+        case .empty: return "SMB 共享名不能为空，请点击「发现共享」自动获取，或手填 NAS 上设置的共享名（例如 NIU）"
+        case .looksLikeIP: return "共享名不能是 IP 地址，请点击「发现共享」自动获取，地址请填在「地址」栏"
         case .illegalChars: return "共享名含非法字符（如 / \\ @ : 或 $），请只使用字母、数字、空格、._-() 或中文"
+        }
+    }
+}
+
+/// SMB 共享名自动发现失败原因（驱动三语可操作提示）
+enum SMBShareDiscoveryIssue: String, Equatable {
+    case invalidHost
+    case timedOut
+    case authRequired
+    case noDiskShares
+    case commandFailed
+
+    var messageKey: String {
+        switch self {
+        case .invalidHost: return "自动发现共享失败：请先填写有效的 NAS 地址与端口"
+        case .timedOut: return "自动发现共享超时：检查网络、NAS 的 SMB 开关与端口，或手填共享名"
+        case .authRequired: return "自动发现共享被拒绝：NAS 关闭了 guest 匿名枚举，请在下方手填共享名或开启 guest 访问"
+        case .noDiskShares: return "自动发现共享：NAS 未返回可用的磁盘共享，请检查 NAS 共享设置或手填共享名"
+        case .commandFailed: return "自动发现共享失败：无法调用 smbutil，请检查系统工具或手填共享名"
         }
     }
 }
@@ -121,6 +140,81 @@ enum ProtocolLogic {
             return .illegalChars
         }
         guard s.count <= 80 else { return .illegalChars }
+        return nil
+    }
+
+    // MARK: - SMB 共享名自动发现（smbutil view -N //guest@host）
+
+    /// 构造匿名枚举共享的 smbutil 参数：绝不拼接密码，也不传用户名表单里的凭据。
+    /// 必须带 `guest` 用户名；不带用户名的 `smbutil view -N //host` 会直接报 Authentication error。
+    /// 非 445 端口写在服务器段 `host:port`，与 smbfsMountSource 一致。
+    static func smbutilViewArguments(host: String, port: Int) -> [String]? {
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard !cleanHost.isEmpty else { return nil }
+        // 仅拒绝明显空白/非法主机字符；IPv4、IPv6 字面量与域名均允许
+        guard cleanHost.unicodeScalars.allSatisfy({ !CharacterSet.whitespacesAndNewlines.contains($0)
+                && !CharacterSet(charactersIn: "/@:[]").contains($0) })
+                || isIPAddress(cleanHost) else { return nil }
+        let hostPart = cleanHost.contains(":") ? "[\(cleanHost)]" : cleanHost
+        let hostPort = (port > 0 && port != 445) ? "\(hostPart):\(port)" : hostPart
+        return ["view", "-N", "-f", "//guest@\(hostPort)"]
+    }
+
+    /// 解析 `smbutil view -N` 的输出，只保留 Disk 类型共享。
+    /// 输出格式：固定列宽表格，列间以 2+ 空格分隔；中文共享名按 UTF-8 字节宽度补空格，
+    /// 因此必须按“Type 列（Disk/Pipe/Print/...）”定位，而不是按固定字符下标切分。
+    /// 过滤 IPC$、打印共享、隐藏管理共享（$ 结尾）与非 Disk 类型；保留中文等非 ASCII 共享名。
+    static func parseSMBShareList(_ output: String) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for rawLine in output.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("---") { continue }
+            if trimmed.hasSuffix("shares listed") || (trimmed.hasPrefix("Share") && trimmed.contains("Type")) { continue }
+            // 按 1+ 空白切列：共享名  /  Type  /  Comments
+            var fields: [String] = []
+            var current = ""
+            var inSpace = false
+            for ch in line {
+                if ch == " " || ch == "\t" {
+                    if !inSpace {
+                        if !current.isEmpty { fields.append(current) }
+                        current = ""
+                        inSpace = true
+                    }
+                } else {
+                    current.append(ch)
+                    inSpace = false
+                }
+            }
+            if !current.isEmpty { fields.append(current) }
+            // 典型行：["DD", "Disk"] 或 ["IPC$", "Pipe", "IPC", "share"]
+            // 共享名内部允许单个空格（如 "Home Share" 仍可能被列切分），
+            // 因此定位 Type 列（独立 token "Disk"），再将其之前的字段以单空格合并为共享名。
+            guard let typeIdx = fields.firstIndex(where: { $0 == "Disk" }), typeIdx > 0 else { continue }
+            let name = fields[..<typeIdx].joined(separator: " ").trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty, !name.hasSuffix("$"), validateSMBShare(name) == nil else { continue }
+            let key = name.lowercased()
+            if seen.insert(key).inserted { result.append(name) }
+        }
+        return result
+    }
+
+    /// 把 smbutil 的退出状态/超时/输出归类为三语可操作错误
+    static func smbShareDiscoveryIssue(timedOut: Bool, status: Int32, output: String) -> SMBShareDiscoveryIssue? {
+        if timedOut { return .timedOut }
+        let text = output.lowercased()
+        if text.contains("authentication error") || text.contains("authentication") || text.contains("logon failure")
+            || text.contains("access denied") || text.contains("permission denied") {
+            return .authRequired
+        }
+        if status != 0 {
+            if text.contains("timed out") || text.contains("timeout") { return .timedOut }
+            return .commandFailed
+        }
+        if parseSMBShareList(output).isEmpty { return .noDiskShares }
         return nil
     }
 

@@ -411,7 +411,16 @@ let changedKeys = [
     "✗ 连不上 SMB：检查 %d 端口、NAS 的 SMB 开关与账号密码",
     SMBShareIssue.empty.messageKey,
     SMBShareIssue.looksLikeIP.messageKey,
-    SMBShareIssue.illegalChars.messageKey
+    SMBShareIssue.illegalChars.messageKey,
+    SMBShareDiscoveryIssue.invalidHost.messageKey,
+    SMBShareDiscoveryIssue.timedOut.messageKey,
+    SMBShareDiscoveryIssue.authRequired.messageKey,
+    SMBShareDiscoveryIssue.noDiskShares.messageKey,
+    SMBShareDiscoveryIssue.commandFailed.messageKey,
+    "发现共享", "发现中…",
+    "✓ 发现 %d 个共享，已自动选择「%@」；可下拉切换或手填覆盖",
+    "✓ 发现 %d 个共享，请从下拉列表选择；也可手填覆盖",
+    "✓ 未填共享名，已自动选择「%@」；可下拉切换或手填覆盖"
 ]
 for key in changedKeys {
     check(enKeys.contains(key) && ruKeys.contains(key), "P0/P1 新增或变更文案三语完整: \(key)")
@@ -616,6 +625,101 @@ check(keychainSrc.contains("guard isPrivateFile(tmp, mode: mode) else"),
       "T3-P1-1 临时文件权限校验不通过则拒绝写入密码")
 check(smbMountSrc.contains("scrubSMBPasswordIfMountFinished()"),
       "T3-P1-1 挂载完成/进程退出后立即擦除密码")
+
+// MARK: - 12. SMB 共享名自动发现（smbutil view -N //guest@host）
+
+let realViewOutput = """
+Share                                           Type    Comments
+-------------------------------
+DD                                              Disk
+IPC$                                            Pipe    IPC share
+家庭共享                                    Disk
+NIU                                             Disk
+
+4 shares listed
+"""
+checkEqual(ProtocolLogic.parseSMBShareList(realViewOutput), ["DD", "家庭共享", "NIU"],
+           "解析真实 smbutil 输出：保留中文共享名、过滤 IPC$ 与 Pipe 类型")
+checkEqual(ProtocolLogic.smbutilViewArguments(host: "192.168.10.100", port: 445),
+           ["view", "-N", "-f", "//guest@192.168.10.100"],
+           "匿名枚举 smbutil 参数带 guest 用户名且无密码")
+checkEqual(ProtocolLogic.smbutilViewArguments(host: "192.168.10.100", port: 1445),
+           ["view", "-N", "-f", "//guest@192.168.10.100:1445"],
+           "匿名枚举支持非 445 端口")
+checkEqual(ProtocolLogic.smbutilViewArguments(host: "fe80::1", port: 1445),
+           ["view", "-N", "-f", "//guest@[fe80::1]:1445"],
+           "匿名枚举支持 IPv6 字面量")
+check(ProtocolLogic.smbutilViewArguments(host: "  ", port: 445) == nil,
+      "空主机拒绝构造 smbutil 参数")
+check(ProtocolLogic.smbutilViewArguments(host: "bad/host", port: 445) == nil,
+      "含斜杠的非法主机拒绝构造 smbutil 参数")
+let smbutilArgsJoined = (ProtocolLogic.smbutilViewArguments(host: "192.168.10.100", port: 445) ?? []).joined(separator: " ")
+check(!smbutilArgsJoined.contains("SECRET_PLAIN") && !smbutilArgsJoined.contains("password"),
+      "smbutil 参数绝不拼入密码")
+
+// 列宽解析：中文按 UTF-8 字节宽度补空格，Type 列位置随名字变化
+let mixedOutput = """
+Share                                           Type    Comments
+-------------------------------
+DD                                              Disk
+家庭共享                                    Disk
+My Photos                                       Disk    Pictures
+IPC$                                            Pipe    IPC share
+PRINTER$                                        Print   Printer
+C$                                              Disk    Default share
+ADMIN$                                          Disk    Remote Admin
+ADMIN@2                                         Disk    Invalid char
+192.168.10.100                                  Disk    Looks like IP
+"""
+checkEqual(ProtocolLogic.parseSMBShareList(mixedOutput), ["DD", "家庭共享", "My Photos"],
+           "解析含中文、空格、IPC$/Print 共享、管理共享与非法名的输出")
+checkEqual(ProtocolLogic.parseSMBShareList(""), [], "空输出返回空列表")
+checkEqual(ProtocolLogic.parseSMBShareList("Share  Type  Comments\n---------------------\n\n0 shares listed\n"), [],
+           "0 shares listed 返回空列表")
+checkEqual(ProtocolLogic.parseSMBShareList("Authentication error: Password incorrect\n"), [],
+           "认证错误输出返回空列表")
+checkEqual(ProtocolLogic.parseSMBShareList(
+    "DD  Disk\n家庭共享  Disk\nDD  Disk\nIPC$  Pipe\n"), ["DD", "家庭共享"],
+    "重复共享名按大小写去重且保留首次顺序")
+checkEqual(ProtocolLogic.parseSMBShareList("DD\tDisk\t\nNIU\tDisk\t\n"), ["DD", "NIU"],
+           "支持 Tab 分隔的表格输出")
+
+// 失败原因归类（超时 / 非零退出 / 空列表 / 认证拒绝）
+checkEqual(ProtocolLogic.smbShareDiscoveryIssue(timedOut: true, status: 0, output: ""), .timedOut,
+          "超时归类 timedOut")
+checkEqual(ProtocolLogic.smbShareDiscoveryIssue(timedOut: false, status: 1, output: "Authentication error"),
+           .authRequired, "认证错误归类 authRequired")
+checkEqual(ProtocolLogic.smbShareDiscoveryIssue(timedOut: false, status: 1, output: "smbutil: command not found"),
+           .commandFailed, "非零退出归类 commandFailed")
+checkEqual(ProtocolLogic.smbShareDiscoveryIssue(timedOut: false, status: 1, output: "Operation timed out"),
+           .timedOut, "非零退出含 timeout 归类 timedOut")
+checkEqual(ProtocolLogic.smbShareDiscoveryIssue(timedOut: false, status: 0, output: "0 shares listed\n"),
+           .noDiskShares, "零 Disk 共享归类 noDiskShares")
+check(ProtocolLogic.smbShareDiscoveryIssue(timedOut: false, status: 0, output: realViewOutput) == nil,
+      "正常输出无错误")
+for issue in [SMBShareDiscoveryIssue.invalidHost, .timedOut, .authRequired, .noDiskShares, .commandFailed] {
+    check(!issue.messageKey.isEmpty, "发现错误文案非空: \(issue.rawValue)")
+}
+checkEqual(SMBShareDiscovery.executable, "/usr/bin/smbutil", "发现使用系统 smbutil")
+check(SMBShareDiscovery.timeout > 0 && SMBShareDiscovery.timeout <= 15,
+      "发现超时有界（\(SMBShareDiscovery.timeout)s）")
+
+// 设置界面接入检查
+let settingsSrcForDiscovery = (try? String(contentsOfFile: "Sources/FourTFTP/SettingsView.swift", encoding: .utf8)) ?? ""
+check(settingsSrcForDiscovery.contains("SMBShareDiscovery.discover(host: h, port: p)"),
+      "设置界面调用 SMBShareDiscovery.discover")
+check(settingsSrcForDiscovery.contains("Picker(\"\", selection: $draft.smbShare)"),
+      "设置界面提供共享名下拉选择")
+check(settingsSrcForDiscovery.contains("TextField(L(\"在 NAS 管理 App 中查看，例如 share\"), text: $draft.smbShare)"),
+      "设置界面保留手填覆盖")
+check(settingsSrcForDiscovery.contains("Button(discoveringShares ? L(\"发现中…\") : L(\"发现共享\"))"),
+      "设置界面提供「发现共享」按钮")
+check(settingsSrcForDiscovery.contains("ProtocolLogic.validateSMBShare(share) == .empty"),
+      "连接测试在未填共享名时触发自动发现")
+check(settingsSrcForDiscovery.contains("if p.protocolType == .smb && ProtocolLogic.validateSMBShare(p.smbShare) == .empty"),
+      "保存时未填共享名自动发现并选第一个可用 Disk 共享")
+check(!settingsSrcForDiscovery.contains("password") || !settingsSrcForDiscovery.contains("smbutilViewArguments"),
+      "设置界面不把密码传给 smbutil 发现路径")
 
 print("")
 print("RESULT: \(passed) PASS, \(failed) FAIL")
