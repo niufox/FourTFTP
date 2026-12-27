@@ -263,6 +263,43 @@ final class ServerMount: ObservableObject, Identifiable {
             self.offlineTicks = 0
             self.publish { self.serverOK = true }
 
+            if self.isSMB {
+                // SMB 传输是否就绪只看隔离 nsmb.conf，不要求卷已挂载；
+                // 卸载后/断线恢复后由 smbTickDecision 驱动自动重挂。
+                if !self.isSMBTransportReady() { self.startTransport() }
+                let transportReady = self.isSMBTransportReady()
+                let readable = isMounted ? self.isMountReadable() : false
+                let decision = ProtocolLogic.smbTickDecision(
+                    isMounted: isMounted,
+                    isReadable: readable,
+                    transportReady: transportReady
+                )
+                self.publish { self.localOK = transportReady }
+                switch decision {
+                case .healthyMounted:
+                    self.publish {
+                        self.mounted = true
+                        self.message = L("正常")
+                    }
+                case .remount:
+                    let ok = self.doMount()
+                    self.publish {
+                        self.mounted = ok
+                        self.message = ok
+                            ? L("SMB 已自动挂载")
+                            : L("SMB 未挂载，正在等待重试")
+                    }
+                case .transportFailed:
+                    if isMounted { self.performUmount() }
+                    self.publish {
+                        self.mounted = false
+                        self.localOK = false
+                        self.message = L("SMB 挂载失败：检查共享名、账号密码与 NAS 的 SMB 设置")
+                    }
+                }
+                return
+            }
+
             var local = self.isServiceHealthy()
             if !local {
                 self.startTransport()
@@ -276,9 +313,8 @@ final class ServerMount: ObservableObject, Identifiable {
                     self.publish {
                         self.mounted = ok
                         self.message = ok
-                            ? L(self.isSMB ? "SMB 已自动挂载" : "已自动挂载")
-                            : L(self.isSMB ? "SMB 未挂载，正在等待重试"
-                                           : "自动挂载失败")
+                            ? L("已自动挂载")
+                            : L("自动挂载失败")
                     }
                 } else {
                     self.publish {
@@ -293,12 +329,11 @@ final class ServerMount: ObservableObject, Identifiable {
                 }
                 self.publish {
                     self.mounted = false
-                    self.message = L(self.isSMB ? "SMB 挂载失败：检查共享名、账号密码与 NAS 的 SMB 设置"
-                                                : "SFTP 服务未就绪：检查网络与服务器 SSH 端口")
+                    self.message = L("SFTP 服务未就绪：检查网络与服务器 SSH 端口")
                 }
             }
 
-            if !self.isSMB && self.tickCount % 15 == 0 { self.cleanupJunk() }
+            if self.tickCount % 15 == 0 { self.cleanupJunk() }
         }
     }
 
@@ -435,17 +470,26 @@ final class ServerMount: ObservableObject, Identifiable {
         return kill(pid, 0) == 0 || errno == EPERM
     }
 
-    /// SMB 真实健康检查：挂载点存在且为 smbfs，并且有界可读。
+    /// SMB 传输就绪：隔离 nsmb.conf 已存在且权限仍为 0700/0600。
+    /// 不要求卷已挂载，确保卸载后 tick 仍能进入自动重挂分支。
+    private func isSMBTransportReady() -> Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: smbRcURL.path)
+            && SMBHomeFiles.isPrivateFile(smbHomeURL, mode: 0o700)
+            && SMBHomeFiles.isPrivateFile(smbRcURL, mode: 0o600)
+    }
+
+    /// SMB 真实健康检查：传输就绪且挂载存在并可读。
     /// SFTP 真实健康检查：rclone 守护进程在跑 + 回环端口可读 + 挂载点是 webdav（与 746485d 一致）。
     private func isServiceHealthy() -> Bool {
         if isSMB {
-            return isVolumeMounted() && isMountReadable()
+            return isSMBTransportReady() && isVolumeMounted() && isMountReadable()
         }
         return isDaemonUp() && isVolumeMounted()
     }
 
     private func waitForService(timeout: TimeInterval) -> Bool {
-        if isSMB { return isServiceHealthy() }
+        if isSMB { return isSMBTransportReady() }
         return waitDaemon(timeout: timeout)
     }
 
@@ -567,15 +611,27 @@ final class ServerMount: ObservableObject, Identifiable {
     }
 
     /// 原生 smbfs 挂载：密码只从钥匙串读入，0600 原子写隔离 HOME 的 nsmb.conf；
-    /// 无密码配置走 guest/匿名挂载（nsmb.conf 不含 password 行），不会因缺凭据被阻断。
+    /// 钥匙串“未设置凭据”(notFound) 才走 guest/匿名挂载；读取失败(failed) 必须报错，绝不静默 guest。
     /// mount_smbfs 认证完成/进程退出后立即原子覆写为无密码模板，并有超时与退出兜底；
     /// 子进程 argv 与环境变量中没有任何密码，不使用未证实有效的 NSMB_CONF。
     private func doSMBMount() -> Bool {
-        let password = SMBKeychain.read(for: remoteName) ?? ""
-        if password.isEmpty {
-            appendLog("SMB 挂载：无已保存凭据，尝试 guest/匿名挂载")
+        let keychainResult = SMBKeychain.readResult(for: remoteName)
+        let decision = ProtocolLogic.credentialDecision(from: keychainResult)
+        let password: String
+        let hasPassword: Bool
+        switch decision {
+        case .readFailed:
+            appendLog("SMB 挂载：读取钥匙串凭据失败，拒绝静默降级为 guest")
+            publish { self.message = L("读取 SMB 凭据失败，请重新输入密码并保存") }
+            return false
+        case .useGuest:
+            appendLog("SMB 挂载：未设置已保存凭据，尝试 guest/匿名挂载")
+            password = ""
+            hasPassword = false
+        case .usePassword(let saved):
+            password = saved
+            hasPassword = true
         }
-        let hasPassword = !password.isEmpty
         if hasPassword {
             guard writeSMBRcfileWithPassword(password) else {
                 appendLog("SMB 凭据写入隔离 nsmb.conf 失败（权限校验未通过）")

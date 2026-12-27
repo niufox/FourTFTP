@@ -113,11 +113,22 @@ enum SMBHomeFiles {
     }
 }
 
+/// 钥匙串读取结果：区分“未设置凭据”与“钥匙串读取失败”，避免后者被静默当作无密码。
+enum SMBKeychainReadResult: Equatable {
+    case found(String)
+    case notFound
+    case failed(OSStatus)
+}
+
 /// SMB 凭据只存 macOS 钥匙串，不进 config.json / rclone.conf / 进程 argv / 应用日志。
 /// SFTP 凭据流程完全不动（仍使用 config.json + rclone obscure + rclone.conf）。
 enum SMBKeychain {
     /// 供自动化测试注入写入失败钩子；生产环境为 nil。
     static var saveOverride: ((String, String) -> Bool)?
+    /// 供自动化测试注入读取结果钩子；生产环境为 nil。
+    static var readOverride: ((String) -> SMBKeychainReadResult)?
+    /// 供自动化测试拦截删除钩子；生产环境为 nil，避免测试触碰真实钥匙串。
+    static var deleteOverride: ((String) -> Bool)?
     private static let servicePrefix = "com.niufox.fourtftp.smb."
 
     private static func query(service: String, account: String) -> [String: Any] {
@@ -150,7 +161,9 @@ enum SMBKeychain {
         return true
     }
 
-    static func read(for remoteName: String) -> String? {
+    /// 读取钥匙串且保留失败原因：errSecItemNotFound 才是“未设置凭据”，其余错误都是读取失败。
+    static func readResult(for remoteName: String) -> SMBKeychainReadResult {
+        if let readOverride = readOverride { return readOverride(remoteName) }
         let service = ProtocolLogic.keychainService(for: remoteName)
         let account = ProtocolLogic.keychainAccount(for: remoteName)
         var q = query(service: service, account: account)
@@ -158,12 +171,27 @@ enum SMBKeychain {
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         let status = SecItemCopyMatching(q as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        switch status {
+        case errSecSuccess:
+            guard let data = item as? Data, let value = String(data: data, encoding: .utf8) else {
+                return .failed(status)
+            }
+            return .found(value)
+        case errSecItemNotFound:
+            return .notFound
+        default:
+            return .failed(status)
+        }
+    }
+
+    static func read(for remoteName: String) -> String? {
+        if case .found(let value) = readResult(for: remoteName) { return value }
+        return nil
     }
 
     @discardableResult
     static func delete(for remoteName: String) -> Bool {
+        if let deleteOverride = deleteOverride { return deleteOverride(remoteName) }
         let status = SecItemDelete(
             query(service: ProtocolLogic.keychainService(for: remoteName),
                   account: ProtocolLogic.keychainAccount(for: remoteName)) as CFDictionary

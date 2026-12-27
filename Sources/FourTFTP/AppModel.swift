@@ -6,6 +6,9 @@ final class AppModel: ObservableObject {
 
     static let shared = AppModel()
 
+    /// 测试钩子：拦截真实挂载对象创建/启动，仅记录生命周期动作；生产环境为 nil。
+    static var mountActivityForTesting: ((String, UUID) -> Void)?
+
     @Published private(set) var mounts: [ServerMount] = []
 
     @Published var launchAtLogin: Bool {
@@ -15,7 +18,9 @@ final class AppModel: ObservableObject {
     private(set) var store: AppStore
     private var timer: Timer?
 
-    let logURL: URL = {
+    let logURL: URL
+
+    private static func defaultLogURL() -> URL {
         let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let u = dir.appendingPathComponent("4tftp-app.log")
@@ -23,11 +28,12 @@ final class AppModel: ObservableObject {
             FileManager.default.createFile(atPath: u.path, contents: nil)
         }
         return u
-    }()
+    }
 
     var rcloneURL: URL? { Bundle.main.url(forResource: "rclone", withExtension: nil) }
 
     init() {
+        logURL = Self.defaultLogURL()
         store = AppStore.load()
         launchAtLogin = UserDefaults.standard.bool(forKey: "launchAtLogin")
         NotificationCenter.default.addObserver(
@@ -47,6 +53,19 @@ final class AppModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             self?.startAll()
         }
+    }
+
+    /// 测试专用初始器：配置、rclone.conf、smb-home 与日志全部指向临时目录，
+    /// 不读取/写入真实 config.json，不杀真实进程，不清理真实挂载，不触碰系统钥匙串。
+    init(testSupportDir: URL, testLogURL: URL) {
+        AppStore.supportDirOverrideForTesting = testSupportDir
+        let fm = FileManager.default
+        try? fm.createDirectory(at: testSupportDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: testLogURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        logURL = testLogURL
+        store = AppStore.load()
+        launchAtLogin = false
+        buildMounts()
     }
 
     // MARK: - 派生状态
@@ -176,11 +195,13 @@ final class AppModel: ObservableObject {
             }
             p.password = ""
         }
-        if isNew {
-            store.servers.append(p)
-        } else if let idx = store.servers.firstIndex(where: { $0.id == p.id }) {
+        // 按 id 幂等更新：同一配置在钥匙串失败后重试时绝不重复追加条目
+        if let idx = store.servers.firstIndex(where: { $0.id == p.id }) {
             store.servers[idx] = p
+        } else {
+            store.servers.append(p)
         }
+        _ = isNew
         try? store.save()
         writeRcloneConf()
         return credentialStatus
@@ -213,13 +234,36 @@ final class AppModel: ObservableObject {
 
     func addServer(_ profile: ServerProfile) -> SMBCredentialStatus {
         var p = profile
-        p.webdavPort = nextFreePort()
+        if let existing = store.servers.first(where: { $0.id == p.id }) {
+            p.webdavPort = existing.webdavPort
+        } else {
+            p.webdavPort = nextFreePort()
+        }
         let status = persistServer(p, isNew: true)
+        if p.protocolType == .smb { p.password = "" }
+        let existingMount = mounts.first(where: { $0.id == p.id })
+        // 测试钩子：不创建真实挂载即可观察失败不启动/重试不重复的生命周期
+        if let activity = Self.mountActivityForTesting {
+            if status != .failed {
+                activity(existingMount == nil ? "start" : "apply", p.id)
+            }
+            appendLog("添加服务器 \(p.displayName) credential=\(status.rawValue)")
+            return status
+        }
         guard let rclone = rcloneURL else { return status }
 
         var used = Set<String>()
-        for m in mounts { used.insert(m.slug.lowercased()) }
+        for m in mounts where m.id != p.id { used.insert(m.slug.lowercased()) }
         let slug = uniqueSlug(p.slugBase, used: &used)
+
+        if let existingMount = existingMount {
+            // 同一 id 重试：只更新既有挂载，不追加重复挂载；钥匙串失败不启动 guest 挂载
+            if status != .failed {
+                existingMount.apply(profile: p, slug: slug)
+            }
+            appendLog("添加服务器（更新既有挂载） \(p.displayName) slug=\(slug) port=\(p.webdavPort) proto=\(p.protocolType.rawValue) credential=\(status.rawValue)")
+            return status
+        }
 
         let m = ServerMount(profile: p,
                             slug: slug,
@@ -228,7 +272,10 @@ final class AppModel: ObservableObject {
                             rcloneURL: rclone,
                             logURL: logURL)
         mounts.append(m)
-        m.start()
+        // 钥匙串写入失败时仅保留配置与未启动的挂载对象，绝不静默 guest 挂载；重试保存后由 updateServer 启动
+        if status != .failed {
+            m.start()
+        }
         appendLog("添加服务器 \(p.displayName) slug=\(slug) port=\(p.webdavPort) proto=\(p.protocolType.rawValue) credential=\(status.rawValue)")
         return status
     }
@@ -238,28 +285,59 @@ final class AppModel: ObservableObject {
         var p = profile
         p.webdavPort = store.servers[idx].webdavPort
         let status = persistServer(p, isNew: false)
-
-        guard let m = mounts.first(where: { $0.id == profile.id }) else { return status }
-
+        if p.protocolType == .smb { p.password = "" }
+        // 钥匙串凭据写入失败：配置虽已更新，但不启动/重启挂载，避免静默 guest 挂载
+        guard status != .failed else {
+            appendLog("更新服务器 \(p.displayName) 凭据未写入钥匙串，保持未挂载 credential=\(status.rawValue)")
+            return status
+        }
+        let existingMount = mounts.first(where: { $0.id == p.id })
+        if let activity = Self.mountActivityForTesting {
+            activity(existingMount == nil ? "start" : "apply", p.id)
+            appendLog("更新服务器 \(p.displayName) credential=\(status.rawValue)")
+            return status
+        }
         var used = Set<String>()
-        for other in mounts where other.id != profile.id { used.insert(other.slug.lowercased()) }
+        for other in mounts where other.id != p.id { used.insert(other.slug.lowercased()) }
         let slug = uniqueSlug(p.slugBase, used: &used)
-        m.apply(profile: p, slug: slug)
+        if let m = existingMount {
+            m.apply(profile: p, slug: slug)
+        } else if let rclone = rcloneURL {
+            let m = ServerMount(profile: p,
+                                slug: slug,
+                                remoteName: Self.remoteName(for: p.id),
+                                confURL: AppStore.rcloneConfURL,
+                                rcloneURL: rclone,
+                                logURL: logURL)
+            mounts.append(m)
+            if p.enabled { m.start() }
+        }
         appendLog("更新服务器 \(p.displayName) slug=\(slug) proto=\(p.protocolType.rawValue) credential=\(status.rawValue)")
         return status
     }
 
     func removeServer(id: UUID) {
-        guard let m = mounts.first(where: { $0.id == id }) else { return }
-        mounts.removeAll { $0.id == id }
-        store.servers.removeAll { $0.id == id }
-        try? store.save()
-        writeRcloneConf()
-        // 钥匙串与 smb-home 清理统一由 shutdownSync 末尾执行，避免重复删除与竞态
-        DispatchQueue.global().async {
-            m.shutdownSync()
+        let mount = mounts.first(where: { $0.id == id })
+        if mount != nil {
+            mounts.removeAll { $0.id == id }
         }
-        appendLog("移除服务器 \(m.profile.displayName)")
+        let hadProfile = store.servers.contains(where: { $0.id == id })
+        if hadProfile {
+            store.servers.removeAll { $0.id == id }
+            try? store.save()
+            writeRcloneConf()
+        }
+        guard mount != nil || hadProfile else { return }
+        if let m = mount {
+            // 钥匙串与 smb-home 清理统一由 shutdownSync 末尾执行，避免重复删除与竞态
+            DispatchQueue.global().async {
+                m.shutdownSync()
+            }
+            appendLog("移除服务器 \(m.profile.displayName)")
+        } else {
+            // 无挂载对象（例如测试初始器或挂载尚未建立）也必须移除并落盘配置，避免幽灵条目
+            appendLog("移除服务器配置 \(id.uuidString.prefix(8))")
+        }
     }
 
     func renameServer(id: UUID, to name: String) {

@@ -62,6 +62,7 @@ struct SettingsView: View {
     @State private var editingExisting = false
     @State private var testResult = ""
     @State private var testing = false
+    @State private var saving = false
     @State private var didInit = false
     @State private var langChoice: AppLang = L10n.shared.setting
     /// 自动发现的共享名列表；下拉选择后仍可直接手填覆盖
@@ -307,7 +308,7 @@ struct SettingsView: View {
 
             HStack(spacing: 10) {
                 Button(testing ? L("测试中…") : L("测试连接")) { testConnection() }
-                    .disabled(testing || !canTest)
+                    .disabled(testing || saving || !canTest)
                 Text(testResult)
                     .font(.caption)
                     .foregroundColor(testResult.hasPrefix("✓") ? .green : (testResult.hasPrefix("✗") ? .red : .secondary))
@@ -324,9 +325,9 @@ struct SettingsView: View {
                 Spacer()
                 Button(L("取消")) { onClose() }
                     .keyboardShortcut(.cancelAction)
-                Button(editingExisting ? L("保存") : L("添加并挂载")) { save() }
+                Button(saving ? L("发现中…") : (editingExisting ? L("保存") : L("添加并挂载"))) { save() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(!canSave)
+                    .disabled(!canSave || saving)
             }
         }
         .padding(20)
@@ -370,8 +371,12 @@ struct SettingsView: View {
     }
 
     private var canTest: Bool {
-        !draft.host.trimmingCharacters(in: .whitespaces).isEmpty
-            && (draft.protocolType != .smb || shareIssue == nil)
+        ProtocolLogic.canTestConnection(
+            proto: draft.protocolType,
+            host: draft.host,
+            port: draft.port,
+            share: draft.smbShare
+        )
     }
 
     // MARK: 动作
@@ -404,48 +409,71 @@ struct SettingsView: View {
     }
 
     private func save() {
+        guard !saving else { return }
         var p = draft
         p.host = p.host.trimmingCharacters(in: .whitespaces)
         p.username = p.username.trimmingCharacters(in: .whitespaces)
         p.remotePath = p.remotePath.trimmingCharacters(in: .whitespaces)
         p.name = p.name.trimmingCharacters(in: .whitespaces)
         p.smbShare = p.smbShare.trimmingCharacters(in: .whitespacesAndNewlines)
-        // 编辑已有 SMB 且密码留空时，沿用钥匙串中的原凭据
+        // 编辑已有 SMB 且密码留空时沿用钥匙串原凭据；读取失败必须报错，绝不静默当作无密码
         if p.protocolType == .smb && p.password.isEmpty && editingExisting {
-            p.password = SMBKeychain.read(for: AppModel.remoteName(for: p.id)) ?? ""
-        }
-        // SMB 未填共享名时自动发现并选取第一个可用 Disk 共享；失败给出三语可操作错误
-        if p.protocolType == .smb && ProtocolLogic.validateSMBShare(p.smbShare) == .empty {
-            let found = SMBShareDiscovery.discover(host: p.host, port: p.port)
-            if let issue = found.issue {
-                testResult = "✗ " + L(issue.messageKey)
+            switch SMBKeychain.readResult(for: AppModel.remoteName(for: p.id)) {
+            case .found(let saved):
+                p.password = saved
+            case .notFound:
+                p.password = ""
+            case .failed:
+                testResult = "✗ " + L("读取 SMB 凭据失败，请重新输入密码并保存")
                 return
             }
-            discoveredShares = found.shares
-            guard let first = found.shares.first else {
-                testResult = "✗ " + L(SMBShareDiscoveryIssue.noDiskShares.messageKey)
-                return
+        }
+        // SMB 未填共享名时在后台发现并选第一个可用 Disk 共享，不阻塞主线程
+        let wasEditingExisting = editingExisting
+        switch ProtocolLogic.smbSavePlan(for: p) {
+        case .persistImmediately:
+            persistDraft(p, wasEditingExisting: wasEditingExisting)
+        case .discoverInBackground(let host, let port):
+            saving = true
+            testResult = L("发现中…")
+            DispatchQueue.global(qos: .userInitiated).async {
+                let found = SMBShareDiscovery.discover(host: host, port: port)
+                DispatchQueue.main.async {
+                    self.saving = false
+                    if let issue = found.issue {
+                        self.testResult = "✗ " + L(issue.messageKey)
+                        return
+                    }
+                    self.discoveredShares = found.shares
+                    guard let first = found.shares.first else {
+                        self.testResult = "✗ " + L(SMBShareDiscoveryIssue.noDiskShares.messageKey)
+                        return
+                    }
+                    var resolved = p
+                    resolved.smbShare = first
+                    self.draft.smbShare = first
+                    self.persistDraft(resolved, wasEditingExisting: wasEditingExisting)
+                }
             }
-            p.smbShare = first
-            draft.smbShare = first
         }
-        let ok = editingExisting ? model.updateServer(p) : model.addServer(p)
-        if !editingExisting && ok == .failed {
-            // 新增失败（无法把条目落盘）：保留表单密码并阻断
-            testResult = L("✗ 保存 SMB 凭据到钥匙串失败：请检查钥匙串是否已解锁后重试")
-            return
+    }
+
+    private func persistDraft(_ input: ServerProfile, wasEditingExisting: Bool) {
+        var p = input
+        let isNewServer = !wasEditingExisting
+        let ok = isNewServer ? model.addServer(p) : model.updateServer(p)
+        if isNewServer {
+            // 配置已由 addServer 落盘；立即切到编辑态，钥匙串失败后重试走更新，绝不重复添加或启动 guest 挂载
+            editingExisting = true
         }
-        if !editingExisting { editingExisting = true }
-        // 不在内存中保留明文密码（仅 SMB；SFTP 表单继续照常回填）
+        // 不在内存中保留明文密码（仅 SMB；钥匙串写入失败时保留表单密码供重试）
         if p.protocolType == .smb {
-            // 钥匙串写入失败时保留表单密码供重试，避免静默丢凭据
             if ok != .failed { draft.password = "" }
             p.password = ""
         }
         selectedID = p.id
         switch ok {
         case .failed:
-            // 仅保存配置，不写损坏凭据；表单密码保留，提示凭据未保存
             testResult = L("配置已保存，但 SMB 凭据未写入钥匙串：请检查钥匙串是否已解锁，密码仍保留在表单中")
         case .notProvided:
             testResult = L("已保存配置，未设置密码")
@@ -524,23 +552,22 @@ struct SettingsView: View {
         }
     }
 
-    /// 在后台尝试一次认证挂载（带 8 秒有界超时），只回报认证成功/失败，不写应用配置。
+    /// 在后台尝试一次认证挂载（带 8 秒有界超时），只回报认证成功/失败原因，不写应用配置。
     /// 凭据来自钥匙串或表单临时文件，绝不拼进 argv / 日志。
     private func probeSMBAuth(host: String, port: Int, username: String, share: String,
-                              password: String, completion: @escaping (Bool) -> Void) {
-        let fm = FileManager.default
+                              password: String, completion: @escaping (Bool, String) -> Void) {
         let home = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("smb-probe-\(UUID().uuidString)", isDirectory: true)
         let rc = home.appendingPathComponent("Library/Preferences/nsmb.conf")
         guard SMBHomeFiles.writeAtomic(
             ProtocolLogic.smbfsRcfileWithPassword(host: host, port: port, password: password), to: rc
         ) else {
-            completion(false)
+            completion(false, "读取 SMB 凭据失败，请重新输入密码并保存")
             return
         }
         let mountPoint = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("smb-probe-mnt-\(UUID().uuidString)", isDirectory: true)
-        try? fm.createDirectory(at: mountPoint, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: mountPoint, withIntermediateDirectories: true)
         let source = ProtocolLogic.smbfsMountSource(
             host: host, port: port,
             username: username.trimmingCharacters(in: .whitespaces).isEmpty ? "guest" : username,
@@ -548,13 +575,14 @@ struct SettingsView: View {
         )
         DispatchQueue.global(qos: .utility).async {
             defer {
-                _ = try? fm.removeItem(at: home)
-                let um = Process()
-                um.executableURL = URL(fileURLWithPath: "/sbin/umount")
-                um.arguments = [mountPoint.path]
-                try? um.run()
-                um.waitUntilExit()
-                try? fm.removeItem(at: mountPoint)
+                _ = try? FileManager.default.removeItem(at: home)
+                // umount 也必须有界超时，避免探测挂载残留进程拖死后台队列
+                _ = BoundedProcess.run(
+                    executable: "/sbin/umount",
+                    arguments: [mountPoint.path],
+                    timeout: 8
+                )
+                _ = try? FileManager.default.removeItem(at: mountPoint)
             }
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/sbin/mount_smbfs")
@@ -563,33 +591,53 @@ struct SettingsView: View {
             let pipe = Pipe()
             p.standardOutput = pipe
             p.standardError = pipe
-            do { try p.run() } catch { completion(false); return }
+            do { try p.run() } catch {
+                try? pipe.fileHandleForReading.close()
+                try? pipe.fileHandleForWriting.close()
+                completion(false, "SMB 挂载失败：检查共享名、账号密码与 NAS 的 SMB 设置")
+                return
+            }
             BoundedProcess.register(p)
             let done = BoundedProcess.waitForExit(p, timeout: 8)
-            _ = pipe.fileHandleForReading.readDataToEndOfFile()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
             try? pipe.fileHandleForReading.close()
             try? pipe.fileHandleForWriting.close()
+            let output = String(data: data, encoding: .utf8) ?? ""
             let mounted = done && p.terminationStatus == 0 && Self.isDirectoryMounted(mountPoint.path)
-            completion(mounted)
+            if mounted {
+                completion(true, "")
+            } else {
+                let failureKey = done
+                    ? ServerMount.smbErrorHint(from: output, status: p.terminationStatus)
+                    : "SMB 挂载超时，已终止以避免 Finder 卡死"
+                completion(false, failureKey)
+            }
         }
     }
 
     private static func isDirectoryMounted(_ path: String) -> Bool {
         var fs = statfs()
         guard statfs(path, &fs) == 0 else { return false }
-        return String(cString: &fs.f_fstypename.0) == "smbfs"
+        let type = withUnsafeBytes(of: fs.f_fstypename) { raw -> String in
+            guard let base = raw.bindMemory(to: CChar.self).baseAddress else { return "" }
+            return String(cString: base)
+        }
+        return type == "smbfs"
     }
 
     private func testConnection() {
+        guard !testing else { return }
         testing = true
         testResult = ""
+        // 统一在主线程读取草稿快照，后台分支不再访问 draft
         let h = draft.host.trimmingCharacters(in: .whitespaces)
         let p = draft.port
         let proto = draft.protocolType
+        let manualShare = draft.smbShare.trimmingCharacters(in: .whitespacesAndNewlines)
+        let inputUsername = draft.username.trimmingCharacters(in: .whitespaces)
         let inputPassword = draft.password
-        let inputUsername = draft.username
         let remoteName = AppModel.remoteName(for: draft.id)
-        DispatchQueue.global().async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let ok = Self.probe(h, p)
             guard ok else {
                 DispatchQueue.main.async {
@@ -601,67 +649,85 @@ struct SettingsView: View {
                 return
             }
 
-            // 第一层：TCP 端口已可达；SMB 继续检查共享名/匿名枚举与认证
-            if proto == .smb {
-                let share = draft.smbShare.trimmingCharacters(in: .whitespacesAndNewlines)
-                let effectivePassword = inputPassword.isEmpty
-                    ? (SMBKeychain.read(for: remoteName) ?? "")
-                    : inputPassword
-                let hasPassword = !effectivePassword.isEmpty
-
-                // 第二层：共享名可达性，复用 T3c 的 SMBShareDiscovery.discover
-                let result = SMBShareDiscovery.discover(host: h, port: p)
+            // 第一层：TCP 端口已可达
+            guard proto == .smb else {
                 DispatchQueue.main.async {
-                    self.discoveredShares = result.shares
-                    if let issue = result.issue {
-                        self.testing = false
-                        self.testResult = "✗ " + L(issue.messageKey)
-                        return
-                    }
-                    if ProtocolLogic.validateSMBShare(share) == .empty {
-                        if let first = result.shares.first {
-                            self.draft.smbShare = first
-                            self.testResult = LF("✓ 发现 %d 个共享，已自动选择「%@」；可下拉切换或手填覆盖",
-                                                 result.shares.count, first)
-                        } else {
-                            self.testing = false
-                            self.testResult = "✗ " + L(SMBShareDiscoveryIssue.noDiskShares.messageKey)
-                            return
-                        }
-                    } else {
-                        self.testResult = LF("✓ 发现 %d 个共享，请从下拉列表选择；也可手填覆盖", result.shares.count)
-                    }
-                }
-                let testShare = share.isEmpty ? (result.shares.first ?? "") : share
-                guard !testShare.isEmpty else { return }
-
-                // 第三层：认证挂载探测；无密码时跳过认证，明确区分端口/共享可达与认证状态
-                guard hasPassword else {
-                    DispatchQueue.main.async {
-                        self.testing = false
-                        self.testResult = L("✓ 端口与共享可达；未提供密码，跳过认证")
-                    }
-                    return
-                }
-                DispatchQueue.main.async {
-                    self.testResult = L("✓ 端口与共享可达，正在测试认证挂载")
-                }
-                let useUser = inputUsername.trimmingCharacters(in: .whitespaces).isEmpty ? "guest" : inputUsername
-                self.probeSMBAuth(host: h, port: p, username: useUser, share: testShare,
-                                  password: effectivePassword) { mounted in
-                    DispatchQueue.main.async {
-                        self.testing = false
-                        self.testResult = mounted
-                            ? L("✓ 端口与共享可达；认证挂载成功")
-                            : L("✓ 端口与共享可达；认证失败，已仅按匿名/guest 探测")
-                    }
+                    self.testing = false
+                    self.testResult = L("✓ 端口可达")
                 }
                 return
             }
 
+            // 解析有效密码：区分表单输入、钥匙串未设置(notFound)与钥匙串读取失败(failed)
+            var effectivePassword = inputPassword
+            if effectivePassword.isEmpty {
+                switch SMBKeychain.readResult(for: remoteName) {
+                case .found(let saved):
+                    effectivePassword = saved
+                case .notFound:
+                    effectivePassword = ""
+                case .failed:
+                    DispatchQueue.main.async {
+                        self.testing = false
+                        self.testResult = "✗ " + L("读取 SMB 凭据失败，请重新输入密码并保存")
+                    }
+                    return
+                }
+            }
+            let hasPassword = !effectivePassword.isEmpty
+
+            // 第二层：共享名可达性，复用 SMBShareDiscovery.discover；准确区分未验证/需认证探测
+            let result = SMBShareDiscovery.discover(host: h, port: p)
+            let resolution = ProtocolLogic.resolveSMBTestShare(
+                manualShare: manualShare,
+                discoveredShares: result.shares,
+                discoveryIssue: result.issue,
+                hasPassword: hasPassword
+            )
+            switch resolution {
+            case .failed(let messageKey):
+                DispatchQueue.main.async {
+                    self.testing = false
+                    self.discoveredShares = result.shares
+                    self.testResult = "✗ " + L(messageKey)
+                }
+            case .verified(let selected, let autoSelected):
+                if !hasPassword {
+                    DispatchQueue.main.async {
+                        self.testing = false
+                        self.discoveredShares = result.shares
+                        if autoSelected { self.draft.smbShare = selected }
+                        self.testResult = L("✓ 端口与共享可达；未提供密码，跳过认证")
+                    }
+                } else {
+                    self.startSMBTestAuth(host: h, port: p, username: inputUsername, share: selected,
+                                          password: effectivePassword, autoSelect: autoSelected,
+                                          shareVerified: true, discovered: result.shares)
+                }
+            case .needsAuthProbe(let selected):
+                self.startSMBTestAuth(host: h, port: p, username: inputUsername, share: selected,
+                                      password: effectivePassword, autoSelect: false,
+                                      shareVerified: false, discovered: result.shares)
+            }
+        }
+    }
+
+    private func startSMBTestAuth(host: String, port: Int, username: String, share: String,
+                                  password: String, autoSelect: Bool, shareVerified: Bool,
+                                  discovered: [String]) {
+        let useUser = username.isEmpty ? "guest" : username
+        DispatchQueue.main.async {
+            self.discoveredShares = discovered
+            if autoSelect { self.draft.smbShare = share }
+            self.testResult = shareVerified
+                ? L("✓ 端口与共享可达，正在测试认证挂载")
+                : L("测试中…")
+        }
+        probeSMBAuth(host: host, port: port, username: useUser, share: share, password: password) {
+            mounted, failureKey in
             DispatchQueue.main.async {
                 self.testing = false
-                self.testResult = L("✓ 端口可达")
+                self.testResult = ProtocolLogic.smbAuthTestMessage(mounted: mounted, failureKey: failureKey)
             }
         }
     }

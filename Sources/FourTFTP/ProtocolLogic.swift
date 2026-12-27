@@ -36,6 +36,33 @@ enum SMBShareDiscoveryIssue: String, Equatable {
     }
 }
 
+/// 钥匙串读取结果对应的凭据处理决定
+enum SMBCredentialDecision: Equatable {
+    case usePassword(String)
+    case useGuest
+    case readFailed
+}
+
+/// SMB 周期检查的自动重挂决策
+enum SMBTickDecision: Equatable {
+    case healthyMounted
+    case remount
+    case transportFailed
+}
+
+/// 连接测试对共享名的处理决定
+enum SMBTestShareResolution: Equatable {
+    case verified(selected: String, autoSelected: Bool)
+    case needsAuthProbe(selected: String)
+    case failed(messageKey: String)
+}
+
+/// 保存前的异步发现计划
+enum SMBSavePlan: Equatable {
+    case persistImmediately
+    case discoverInBackground(host: String, port: Int)
+}
+
 /// 服务器后端协议。rawValue 直接写入 config.json，缺省即 sftp（旧配置零迁移）。
 enum ServerProtocol: String, Codable, CaseIterable, Identifiable {
     case sftp
@@ -148,58 +175,218 @@ enum ProtocolLogic {
     /// 构造匿名枚举共享的 smbutil 参数：绝不拼接密码，也不传用户名表单里的凭据。
     /// 必须带 `guest` 用户名；不带用户名的 `smbutil view -N //host` 会直接报 Authentication error。
     /// 非 445 端口写在服务器段 `host:port`，与 smbfsMountSource 一致。
+    /// host 采用严格允许清单：合法 IPv4/IPv6 字面量或 RFC 风格主机名，拒绝空白、斜杠、@、分号等。
     static func smbutilViewArguments(host: String, port: Int) -> [String]? {
-        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        guard !cleanHost.isEmpty else { return nil }
-        // 仅拒绝明显空白/非法主机字符；IPv4、IPv6 字面量与域名均允许
-        guard cleanHost.unicodeScalars.allSatisfy({ !CharacterSet.whitespacesAndNewlines.contains($0)
-                && !CharacterSet(charactersIn: "/@:[]").contains($0) })
-                || isIPAddress(cleanHost) else { return nil }
+        guard let cleanHost = validatedHost(host) else { return nil }
         let hostPart = cleanHost.contains(":") ? "[\(cleanHost)]" : cleanHost
         let hostPort = (port > 0 && port != 445) ? "\(hostPart):\(port)" : hostPart
         return ["view", "-N", "-f", "//guest@\(hostPort)"]
     }
 
+    /// 校验主机参数并返回去掉首尾空白/方括号的规范值。
+    /// 只接受 IPv4/IPv6 字面量或由字母、数字、连字符组成的点分主机名标签。
+    static func validatedHost(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var candidate = trimmed
+        if candidate.hasPrefix("[") && candidate.hasSuffix("]") {
+            candidate = String(candidate.dropFirst().dropLast())
+        }
+        guard !candidate.isEmpty else { return nil }
+        if isIPAddress(candidate) { return candidate }
+        guard candidate.count <= 253, !candidate.hasPrefix("."), !candidate.hasSuffix(".") else {
+            return nil
+        }
+        let labels = candidate.split(separator: ".", omittingEmptySubsequences: false)
+        guard !labels.isEmpty else { return nil }
+        for labelSlice in labels {
+            let label = String(labelSlice)
+            guard !label.isEmpty, label.count <= 63 else { return nil }
+            guard label.first != "-", label.last != "-" else { return nil }
+            let valid = label.unicodeScalars.allSatisfy { s in
+                (s.value >= 48 && s.value <= 57) || // 0-9
+                (s.value >= 65 && s.value <= 90) || // A-Z
+                (s.value >= 97 && s.value <= 122) || // a-z
+                s.value == 45 // '-'
+            }
+            guard valid else { return nil }
+        }
+        return candidate
+    }
+
+    private static let smbShareTypeTokens: Set<String> = ["Disk", "Pipe", "Print", "Comm", "IPC"]
+
     /// 解析 `smbutil view -N` 的输出，只保留 Disk 类型共享。
-    /// 输出格式：固定列宽表格，列间以 2+ 空格分隔；中文共享名按 UTF-8 字节宽度补空格，
-    /// 因此必须按“Type 列（Disk/Pipe/Print/...）”定位，而不是按固定字符下标切分。
-    /// 过滤 IPC$、打印共享、隐藏管理共享（$ 结尾）与非 Disk 类型；保留中文等非 ASCII 共享名。
+    /// 输出格式：固定列宽表格，表头 Type 从 UTF-8 字节偏移 N 开始（真实输出为 48），
+    /// 中文共享名按 UTF-8 字节宽度补空格，因此按字节列切片读取 Share / Type，
+    /// 保留共享名内部多个空格，不再 token 拼接合并空格，也不会把以 Disk 开头的共享名过滤掉。
+    /// 过滤 IPC$、打印/管道共享、隐藏管理共享（$ 结尾）与非 Disk 类型；保留中文等非 ASCII 共享名。
     static func parseSMBShareList(_ output: String) -> [String] {
+        let lines = output.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: "\r")) }
+        var typeColumn: Int?
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("Share"), trimmed.contains("Type"),
+               let range = line.range(of: "Type") {
+                typeColumn = line.utf8.distance(from: line.utf8.startIndex, to: range.lowerBound)
+                break
+            }
+        }
         var result: [String] = []
         var seen = Set<String>()
-        for rawLine in output.split(separator: "\n", omittingEmptySubsequences: false) {
-            let line = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+        for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty || trimmed.hasPrefix("---") { continue }
-            if trimmed.hasSuffix("shares listed") || (trimmed.hasPrefix("Share") && trimmed.contains("Type")) { continue }
-            // 按 1+ 空白切列：共享名  /  Type  /  Comments
-            var fields: [String] = []
-            var current = ""
-            var inSpace = false
-            for ch in line {
-                if ch == " " || ch == "\t" {
-                    if !inSpace {
-                        if !current.isEmpty { fields.append(current) }
-                        current = ""
-                        inSpace = true
-                    }
-                } else {
-                    current.append(ch)
-                    inSpace = false
-                }
-            }
-            if !current.isEmpty { fields.append(current) }
-            // 典型行：["DD", "Disk"] 或 ["IPC$", "Pipe", "IPC", "share"]
-            // 共享名内部允许单个空格（如 "Home Share" 仍可能被列切分），
-            // 因此定位 Type 列（独立 token "Disk"），再将其之前的字段以单空格合并为共享名。
-            guard let typeIdx = fields.firstIndex(where: { $0 == "Disk" }), typeIdx > 0 else { continue }
-            let name = fields[..<typeIdx].joined(separator: " ").trimmingCharacters(in: .whitespaces)
+            if trimmed.hasSuffix("shares listed") { continue }
+            if trimmed.hasPrefix("Share") && trimmed.contains("Type") { continue }
+            guard let row = splitSMBShareRow(line, typeColumn: typeColumn) else { continue }
+            guard row.type == "Disk" else { continue }
+            let name = row.name.trimmingCharacters(in: .whitespaces)
             guard !name.isEmpty, !name.hasSuffix("$"), validateSMBShare(name) == nil else { continue }
             let key = name.lowercased()
             if seen.insert(key).inserted { result.append(name) }
         }
         return result
+    }
+
+    private static func splitSMBShareRow(_ line: String, typeColumn: Int?) -> (name: String, type: String)? {
+        // 1) 表头固定列宽：按 UTF-8 字节偏移切分 Share / Type，完整保留共享名内部空格
+        if let col = typeColumn {
+            let bytes = Array(line.utf8)
+            if bytes.count > col {
+                let share = String(decoding: bytes[..<col], as: UTF8.self)
+                let tail = String(decoding: bytes[col...], as: UTF8.self)
+                    .trimmingCharacters(in: .whitespaces)
+                guard let type = tail.split(whereSeparator: { $0 == " " || $0 == "\t" }).first,
+                      smbShareTypeTokens.contains(String(type)) else {
+                    return splitSMBShareRowByColumns(line)
+                }
+                return (share, String(type))
+            }
+        }
+        return splitSMBShareRowByColumns(line)
+    }
+
+    /// 无表头或短行兜底：先按 Tab / 连续 2+ 空格切列（保留共享名内单个空格），
+    /// 再退回 token 扫描并选择第一个位于共享名之后的已知 Type token。
+    private static func splitSMBShareRowByColumns(_ line: String) -> (name: String, type: String)? {
+        let columns = splitOnWideGaps(line)
+        if columns.count >= 2, smbShareTypeTokens.contains(columns[1]) {
+            return (columns[0], columns[1])
+        }
+        let fields = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        guard fields.count >= 2 else { return nil }
+        let typeIndices = fields.indices.filter { $0 > 0 && smbShareTypeTokens.contains(fields[$0]) }
+        guard let typeIdx = typeIndices.first else { return nil }
+        return (fields[..<typeIdx].joined(separator: " "), fields[typeIdx])
+    }
+
+    private static func splitOnWideGaps(_ line: String) -> [String] {
+        var columns: [String] = []
+        var current = ""
+        var spaces = 0
+        func flush() {
+            let t = current.trimmingCharacters(in: .whitespaces)
+            if !t.isEmpty { columns.append(t) }
+            current = ""
+        }
+        for ch in line {
+            if ch == "\t" {
+                flush()
+                spaces = 0
+            } else if ch == " " {
+                spaces += 1
+                if spaces == 1 {
+                    current.append(ch)
+                } else if spaces == 2 {
+                    if current.hasSuffix(" ") { current.removeLast() }
+                    flush()
+                }
+            } else {
+                spaces = 0
+                current.append(ch)
+            }
+        }
+        flush()
+        return columns
+    }
+
+    // MARK: - SMB 凭据读取判定 / 自动重挂 / 连接测试与保存决策
+
+    /// 钥匙串读取结果到挂载/测试行为的统一判定：
+    /// `notFound` 才是“未设置密码”可走 guest；`failed` 必须报错，绝不静默降级 guest。
+    static func credentialDecision(from result: SMBKeychainReadResult) -> SMBCredentialDecision {
+        switch result {
+        case .found(let password):
+            return password.isEmpty ? .useGuest : .usePassword(password)
+        case .notFound:
+            return .useGuest
+        case .failed:
+            return .readFailed
+        }
+    }
+
+    /// SMB tick 的自动重挂决策：只要服务器可达且传输就绪，未挂载或挂载不可读都应自动重挂。
+    static func smbTickDecision(isMounted: Bool, isReadable: Bool, transportReady: Bool) -> SMBTickDecision {
+        guard transportReady else { return .transportFailed }
+        if isMounted && isReadable { return .healthyMounted }
+        return .remount
+    }
+
+    /// 连接测试的共享名解析：区分自动发现成功、手填共享不在列表需认证探测、以及未验证失败。
+    static func resolveSMBTestShare(
+        manualShare: String,
+        discoveredShares: [String],
+        discoveryIssue: SMBShareDiscoveryIssue?,
+        hasPassword: Bool
+    ) -> SMBTestShareResolution {
+        let manual = manualShare.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let issue = discoveryIssue {
+            if (issue == .authRequired || issue == .noDiskShares) && !manual.isEmpty && hasPassword {
+                return .needsAuthProbe(selected: manual)
+            }
+            return .failed(messageKey: issue.messageKey)
+        }
+        if manual.isEmpty {
+            if let first = discoveredShares.first {
+                return .verified(selected: first, autoSelected: true)
+            }
+            return .failed(messageKey: SMBShareDiscoveryIssue.noDiskShares.messageKey)
+        }
+        if let canonical = discoveredShares.first(where: { $0.caseInsensitiveCompare(manual) == .orderedSame }) {
+            return .verified(selected: canonical, autoSelected: false)
+        }
+        if hasPassword {
+            return .needsAuthProbe(selected: manual)
+        }
+        return .failed(messageKey: "SMB 共享名不在自动发现列表中：请从下拉列表选择，或填写密码后测试")
+    }
+
+    /// 认证挂载探测结果的用户文案：成功才用绿色 ✓，失败必须用 ✗ 引导修正。
+    static func smbAuthTestMessage(mounted: Bool, failureKey: String) -> String {
+        if mounted { return L("✓ 端口与共享可达；认证挂载成功") }
+        return "✗ " + L(failureKey)
+    }
+
+    /// 测试连接按钮是否可用：SMB 共享名为空也允许测试，以便触发自动发现。
+    static func canTestConnection(proto: ServerProtocol, host: String, port: Int, share: String) -> Bool {
+        guard !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              port > 0, port < 65536 else { return false }
+        switch proto {
+        case .sftp: return true
+        case .smb:
+            let issue = validateSMBShare(share)
+            return issue == nil || issue == .empty
+        }
+    }
+
+    /// 保存计划：SMB 共享名为空时先异步发现，不在主线程同步阻塞 8 秒。
+    static func smbSavePlan(for profile: ServerProfile) -> SMBSavePlan {
+        if profile.protocolType == .smb && validateSMBShare(profile.smbShare) == .empty {
+            return .discoverInBackground(host: profile.host, port: profile.port)
+        }
+        return .persistImmediately
     }
 
     /// 把 smbutil 的退出状态/超时/输出归类为三语可操作错误

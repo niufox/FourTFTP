@@ -117,7 +117,8 @@ final class L10n {
         "✓ 端口与共享可达；未提供密码，跳过认证": "✓ Port and share reachable; no password provided, authentication skipped",
         "✓ 端口与共享可达，正在测试认证挂载": "✓ Port and share reachable, testing authenticated mount",
         "✓ 端口与共享可达；认证挂载成功": "✓ Port and share reachable; authenticated mount succeeded",
-        "✓ 端口与共享可达；认证失败，已仅按匿名/guest 探测": "✓ Port and share reachable; authentication failed, probed as anonymous/guest only",
+        "SMB 共享名不在自动发现列表中：请从下拉列表选择，或填写密码后测试":
+            "SMB share is not in the discovered list — pick one from the list, or enter a password and test again",
         "✗ 连不上，检查地址/端口/网络": "✗ Cannot connect — check host / port / network",
         "✗ 连不上 SMB：检查 %d 端口、NAS 的 SMB 开关与账号密码":
             "✗ Cannot reach SMB — check port %d, the NAS SMB switch, and account password",
@@ -283,7 +284,8 @@ final class L10n {
         "✓ 端口与共享可达；未提供密码，跳过认证": "✓ Порт и ресурс доступны; пароль не указан, проверка подлинности пропущена",
         "✓ 端口与共享可达，正在测试认证挂载": "✓ Порт и ресурс доступны, проверка монтирования с учётными данными",
         "✓ 端口与共享可达；认证挂载成功": "✓ Порт и ресурс доступны; монтирование с учётными данными выполнено",
-        "✓ 端口与共享可达；认证失败，已仅按匿名/guest 探测": "✓ Порт и ресурс доступны; ошибка проверки подлинности, выполнен только анонимный/guest-просмотр",
+        "SMB 共享名不在自动发现列表中：请从下拉列表选择，或填写密码后测试":
+            "Ресурс SMB отсутствует в списке обнаруженных — выберите его из списка или введите пароль и повторите проверку",
         "✗ 连不上，检查地址/端口/网络": "✗ Нет связи — проверьте адрес / порт / сеть",
         "✗ 连不上 SMB：检查 %d 端口、NAS 的 SMB 开关与账号密码":
             "✗ Нет связи по SMB — проверьте порт %d, включённый SMB на NAS и учётные данные",

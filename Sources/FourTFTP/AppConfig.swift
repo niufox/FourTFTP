@@ -75,7 +75,14 @@ struct ServerProfile: Codable, Identifiable, Equatable {
 struct AppStore: Codable {
     var servers: [ServerProfile] = []
 
+    /// 测试专用：注入临时 Application Support 目录，生产环境保持 nil，绝不读写用户真实配置。
+    static var supportDirOverrideForTesting: URL?
+
     static var supportDir: URL {
+        if let override = supportDirOverrideForTesting {
+            try? FileManager.default.createDirectory(at: override, withIntermediateDirectories: true)
+            return override
+        }
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("4T FTP", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

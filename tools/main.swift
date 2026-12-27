@@ -24,6 +24,12 @@ func checkEqual<T: Equatable>(_ a: T, _ b: T, _ name: String) {
     check(a == b, "\(name)  (got: \(a), want: \(b))")
 }
 
+// P0: 记录用户真实 config.json 的只读快照；测试结束断言字节完全不变（测试自身必须使用隔离临时目录）
+let realUserConfigURL = FileManager.default
+    .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    .appendingPathComponent("4T FTP/config.json")
+let realUserConfigBefore = try? Data(contentsOf: realUserConfigURL)
+
 // MARK: - 1. 默认端口
 
 checkEqual(ProtocolLogic.defaultPort(for: .sftp), 22, "SFTP 默认端口 22")
@@ -597,9 +603,12 @@ check(!appModelSrc.contains("SMBKeychain.delete(for: Self.remoteName(for: id))")
       "P1-3 removeServer 不再单独删除钥匙串")
 
 let settingsSrc = (try? String(contentsOfFile: "Sources/FourTFTP/SettingsView.swift", encoding: .utf8)) ?? ""
-check(settingsSrc.contains("let ok = editingExisting ? model.updateServer(p) : model.addServer(p)"),
+check(settingsSrc.contains("let ok = isNewServer ? model.addServer(p) : model.updateServer(p)"),
       "P1-2 save 感知保存结果")
-check(settingsSrc.contains("✗ 保存 SMB 凭据到钥匙串失败"), "P1-2 显示三语钥匙串失败提示")
+check(settingsSrc.contains("if isNewServer {\n            // 配置已由 addServer 落盘；立即切到编辑态"),
+      "P1.1 新服务器钥匙串失败也在落盘后切到编辑态，重试走更新")
+check(!settingsSrc.contains("if !editingExisting && ok == .failed {"),
+      "P1.1 移除 .failed 早退导致的重复 addServer")
 check(settingsSrc.contains("if ok != .failed { draft.password = \"\" }"),
       "T3d 钥匙串失败时保留表单密码，成功时清空内存明文")
 check(settingsSrc.contains("case .notProvided:"), "T3d 无密码保存分支")
@@ -735,18 +744,24 @@ check(settingsSrcForDiscovery.contains("✓ 端口与共享可达；未提供密
       "T3d 无密码测试分层明确跳过认证且视为可达")
 check(settingsSrcForDiscovery.contains("probeSMBAuth("),
       "T3d 有密码测试继续尝试认证挂载")
-check(settingsSrcForDiscovery.contains("✓ 端口与共享可达；认证失败，已仅按匿名/guest 探测"),
-      "T3d 认证失败与端口/共享可达明确区分")
+check(!settingsSrcForDiscovery.contains("✓ 端口与共享可达；认证失败，已仅按匿名/guest 探测"),
+      "P1.4 认证失败不再显示绿色 ✓ 文案")
+check(settingsSrcForDiscovery.contains("ProtocolLogic.smbAuthTestMessage(mounted: mounted, failureKey: failureKey)"),
+      "P1.4 认证结果统一走失败红色判定")
 check(settingsSrcForDiscovery.contains("密码可留空：仅保存配置"),
       "T3d 表单提示密码可留空")
-check(settingsSrcForDiscovery.contains("if p.protocolType == .smb && ProtocolLogic.validateSMBShare(p.smbShare) == .empty"),
-      "保存时未填共享名自动发现并选第一个可用 Disk 共享")
+check(settingsSrcForDiscovery.contains("ProtocolLogic.smbSavePlan(for: p)"),
+      "P1.5 保存时未填共享名走异步发现计划")
 check(!settingsSrcForDiscovery.contains("smbutilViewArguments"),
       "设置界面不把密码传给 smbutil 发现路径")
 
 let mountSrc = (try? String(contentsOfFile: "Sources/FourTFTP/ServerMount.swift", encoding: .utf8)) ?? ""
-check(mountSrc.contains("let password = SMBKeychain.read(for: remoteName) ?? \"\""),
-      "T3d 无密码挂载不因钥匙串缺凭据而阻断")
+check(mountSrc.contains("let keychainResult = SMBKeychain.readResult(for: remoteName)"),
+      "P1.2 挂载读取钥匙串保留读取结果类型")
+check(!mountSrc.contains("SMBKeychain.read(for: remoteName) ??"),
+      "P1.2 不把钥匙串读取失败当作无密码")
+check(mountSrc.contains("case .readFailed:"),
+      "P1.2 钥匙串读取失败明确报错而非 guest 挂载")
 check(mountSrc.contains("let mountUser = hasPassword ? profile.username : \"guest\""),
       "T3d 无密码时以 guest 用户名构造 smbfs 挂载源")
 check(mountSrc.contains("if hasPassword {\n            guard writeSMBRcfileWithPassword(password) else"),
@@ -776,7 +791,7 @@ let t3dTrilingualKeys = [
     "✓ 端口与共享可达；未提供密码，跳过认证",
     "✓ 端口与共享可达，正在测试认证挂载",
     "✓ 端口与共享可达；认证挂载成功",
-    "✓ 端口与共享可达；认证失败，已仅按匿名/guest 探测"
+    "SMB 共享名不在自动发现列表中：请从下拉列表选择，或填写密码后测试"
 ]
 for key in t3dTrilingualKeys {
     check(enSectionT3d.contains("\"\(key)\"") && ruSectionT3d.contains("\"\(key)\""),
@@ -832,9 +847,8 @@ let t3dConfigJSON = String(data: try! JSONEncoder().encode(AppStore(servers: [t3
 check(t3dConfigJSON.contains("\"smbShare\":\"NIU\"") && t3dConfigJSON.contains("\"password\":\"\""),
       "T3d 无密码配置写入 config.json 不含明文密码")
 
-// 钥匙串失败降级：通过 SMBKeychain.saveOverride 注入真实钥匙串写入失败，
-// 验证 persistServer 仍落盘配置、不写损坏凭据、不覆盖已有凭据、返回 .failed。
-// 不修改系统默认钥匙串或搜索列表，不弹出系统钥匙串密码框，测试结束在 defer 中恢复钩子。
+// MARK: - 13b. P0 测试完全隔离：临时 config / 日志、不触碰真实配置、进程与钥匙串
+
 func _runOnMainQueue<T>(_ body: @escaping () -> T) -> T {
     if Thread.isMainThread { return body() }
     var result: T!
@@ -847,36 +861,296 @@ func _runOnMainQueue<T>(_ body: @escaping () -> T) -> T {
     return result
 }
 let t3dOrigSaveOverride = SMBKeychain.saveOverride
-defer { SMBKeychain.saveOverride = t3dOrigSaveOverride }
+let t3dOrigReadOverride = SMBKeychain.readOverride
+let t3dOrigDeleteOverride = SMBKeychain.deleteOverride
+let t3dOrigMountActivity = AppModel.mountActivityForTesting
+let t3dOrigSupportOverride = AppStore.supportDirOverrideForTesting
+
+let testSupportDir = tmpRoot.appendingPathComponent("isolated-support", isDirectory: true)
+let testLogURL = tmpRoot.appendingPathComponent("isolated-logs/app.log")
+let tempConfigURL = testSupportDir.appendingPathComponent("config.json")
+check(testSupportDir.path != realUserConfigURL.deletingLastPathComponent().path,
+      "P0 隔离测试目录与用户真实配置目录不同")
+
+var mountActivities: [(String, UUID)] = []
+AppModel.mountActivityForTesting = { action, id in
+    mountActivities.append((action, id))
+}
+var keychainDeletes: [String] = []
+SMBKeychain.deleteOverride = { remoteName in
+    keychainDeletes.append(remoteName)
+    return true
+}
+var keychainReads: [String] = []
+SMBKeychain.readOverride = { remoteName in
+    keychainReads.append(remoteName)
+    return .notFound
+}
 var t3dSaveAttempts: [(String, String)] = []
+var t3dSaveShouldFail = true
 SMBKeychain.saveOverride = { password, remoteName in
     t3dSaveAttempts.append((password, remoteName))
-    return false
+    return !t3dSaveShouldFail
 }
-_ = _runOnMainQueue {
-    let model = AppModel.shared
-    let before = model.store.servers.count
-    var p = t3dSMB
-    p.password = "NEVER_WRITE_THIS"
-    let status = model.persistServer(p, isNew: true)
-    checkEqual(status, .failed, "T3d 钥匙串不可写时返回 .failed 而非阻断配置")
-    check(model.store.servers.contains(where: { $0.id == p.id && $0.password.isEmpty }),
-          "T3d 钥匙串失败仍仅保存配置且不写损坏凭据")
-    checkEqual(model.store.servers.count, before + 1, "T3d 配置条目已落盘")
-    check(t3dSaveAttempts.count == 1 && t3dSaveAttempts[0].1 == AppModel.remoteName(for: p.id),
-          "T3d 有密码时调用 SMBKeychain.save 并命中该服务器凭据项")
-    // 无密码保存不调用钥匙串写入
-    t3dSaveAttempts.removeAll()
-    var noPassword = t3dSMB
-    noPassword.id = UUID()
-    let statusNoPassword = model.persistServer(noPassword, isNew: true)
-    checkEqual(statusNoPassword, .notProvided, "T3d 无密码保存返回 .notProvided")
-    check(t3dSaveAttempts.isEmpty, "T3d 无密码保存不写钥匙串")
-    check(model.store.servers.contains(where: { $0.id == noPassword.id }),
-          "T3d 无密码配置已落盘")
-    model.removeServer(id: p.id)
-    model.removeServer(id: noPassword.id)
+
+let isolatedModel: AppModel = _runOnMainQueue {
+    AppModel(testSupportDir: testSupportDir, testLogURL: testLogURL)
 }
+checkEqual(isolatedModel.store.servers.count, 0, "P0 隔离测试初始器从空临时配置启动")
+check(isolatedModel.mounts.isEmpty, "P0 测试环境无 rclone 时不创建真实挂载对象")
+check(keychainReads.isEmpty && keychainDeletes.isEmpty && t3dSaveAttempts.isEmpty,
+      "P0 隔离模型初始化不访问钥匙串")
+
+// 钥匙串失败：配置仍落盘、密码不进 config、不启动 guest 挂载
+var smbWithPw = t3dSMB
+smbWithPw.id = UUID()
+smbWithPw.name = "P0隔离SMB"
+smbWithPw.password = "NEVER_WRITE_THIS"
+mountActivities.removeAll()
+t3dSaveAttempts.removeAll()
+t3dSaveShouldFail = true
+let failedStatus = _runOnMainQueue { isolatedModel.addServer(smbWithPw) }
+checkEqual(failedStatus, .failed, "T3d 钥匙串不可写时返回 .failed 而非阻断配置")
+check(t3dSaveAttempts.count == 1 && t3dSaveAttempts[0].1 == AppModel.remoteName(for: smbWithPw.id),
+      "T3d 有密码时调用 SMBKeychain.save 并命中该服务器凭据项")
+check(mountActivities.isEmpty, "P1.1 新服务器钥匙串失败时不启动/不挂载（不静默 guest）")
+checkEqual(isolatedModel.store.servers.filter { $0.id == smbWithPw.id }.count, 1,
+           "P1.1 新服务器钥匙串失败后配置条目仅 1 条")
+check(isolatedModel.store.servers.contains(where: { $0.id == smbWithPw.id && $0.password.isEmpty }),
+      "T3d 钥匙串失败仍仅保存配置且不写损坏凭据")
+let tempJSONAfterFirst = (try? String(contentsOf: tempConfigURL, encoding: .utf8)) ?? ""
+checkEqual(tempJSONAfterFirst.components(separatedBy: smbWithPw.id.uuidString).count - 1, 1,
+           "P0 临时 config.json 只落盘 1 条配置")
+check(!tempJSONAfterFirst.contains("NEVER_WRITE_THIS"), "P0 临时 config.json 不含明文密码")
+let tempConfigAttrs = try? FileManager.default.attributesOfItem(atPath: tempConfigURL.path)
+let tempConfigPerm = (tempConfigAttrs?[.posixPermissions] as? NSNumber)?.intValue ?? 0
+checkEqual(tempConfigPerm & 0o777, 0o600, "P0 临时 config.json 权限为 0600")
+
+// 重试（钥匙串恢复）：走更新，不重复追加 store 条目，只启动一次挂载
+t3dSaveAttempts.removeAll()
+mountActivities.removeAll()
+t3dSaveShouldFail = false
+var retryProfile = smbWithPw
+retryProfile.password = "SECOND_TRY_PASSWORD"
+let retryStatus = _runOnMainQueue { isolatedModel.updateServer(retryProfile) }
+checkEqual(retryStatus, .saved, "P1.1 钥匙串解锁后重试更新成功")
+checkEqual(isolatedModel.store.servers.filter { $0.id == smbWithPw.id }.count, 1,
+           "P1.1 新服务器失败后重试不产生重复 store 条目")
+checkEqual(mountActivities.count, 1, "P1.1 重试成功只启动一次挂载")
+check(mountActivities.first?.0 == "start" && mountActivities.first?.1 == smbWithPw.id,
+      "P1.1 重试成功挂载动作命中该服务器")
+checkEqual(t3dSaveAttempts.count, 1, "P1.1 重试仅写入一次钥匙串凭据")
+
+// 更新已有服务器时钥匙串再次失败：不重启挂载、不产生重复配置
+t3dSaveShouldFail = true
+mountActivities.removeAll()
+var editFail = retryProfile
+editFail.password = "FAILED_EDIT_PASSWORD"
+let editFailStatus = _runOnMainQueue { isolatedModel.updateServer(editFail) }
+checkEqual(editFailStatus, .failed, "P1.1 钥匙串失败时更新返回 .failed")
+check(mountActivities.isEmpty, "P1.1 钥匙串失败时更新不启动/不重启挂载（不静默 guest）")
+checkEqual(isolatedModel.store.servers.filter { $0.id == smbWithPw.id }.count, 1,
+           "P1.1 失败更新仍不重复配置条目")
+
+// 无密码保存：只保存配置、不写钥匙串
+t3dSaveAttempts.removeAll()
+mountActivities.removeAll()
+t3dSaveShouldFail = false
+var noPassword = t3dSMB
+noPassword.id = UUID()
+noPassword.password = ""
+noPassword.smbShare = "DD"
+let statusNoPassword = _runOnMainQueue { isolatedModel.addServer(noPassword) }
+checkEqual(statusNoPassword, .notProvided, "T3d 无密码保存返回 .notProvided")
+check(t3dSaveAttempts.isEmpty, "T3d 无密码保存不写钥匙串")
+checkEqual(mountActivities.filter { $0.1 == noPassword.id }.count, 1,
+           "T3d 无密码保存可启动挂载")
+check(isolatedModel.store.servers.contains(where: { $0.id == noPassword.id && $0.password.isEmpty }),
+      "T3d 无密码配置已落盘")
+
+// P0: removeServer 在无 ServerMount 时也必须移除配置，避免幽灵条目
+_runOnMainQueue {
+    isolatedModel.removeServer(id: smbWithPw.id)
+    isolatedModel.removeServer(id: noPassword.id)
+}
+check(isolatedModel.store.servers.isEmpty, "P0 removeServer 无挂载对象时也移除配置，不留幽灵条目")
+check(keychainDeletes.isEmpty, "P0 测试移除配置不触碰真实钥匙串删除")
+let tempJSONAfterRemove = (try? String(contentsOf: tempConfigURL, encoding: .utf8)) ?? ""
+check(!tempJSONAfterRemove.contains(smbWithPw.id.uuidString)
+      && !tempJSONAfterRemove.contains(noPassword.id.uuidString),
+      "P0 临时 config.json 已同步移除测试条目")
+
+// MARK: - 14. P1/P2 真实行为断言（不依赖源码字符串）
+
+// P1.2 钥匙串读取失败 vs 未设置凭据
+checkEqual(ProtocolLogic.credentialDecision(from: SMBKeychainReadResult.failed(errSecInteractionNotAllowed)),
+           .readFailed, "P1.2 钥匙串读取失败判定为 readFailed")
+checkEqual(ProtocolLogic.credentialDecision(from: SMBKeychainReadResult.notFound),
+           .useGuest, "P1.2 钥匙串 notFound 才允许 guest")
+checkEqual(ProtocolLogic.credentialDecision(from: SMBKeychainReadResult.found("pw123")),
+           .usePassword("pw123"), "P1.2 钥匙串有密码时使用密码")
+checkEqual(ProtocolLogic.credentialDecision(from: SMBKeychainReadResult.found("")),
+           .useGuest, "P1.2 空密码按未设置处理")
+SMBKeychain.readOverride = { _ in .failed(errSecInteractionNotAllowed) }
+let failRead = SMBKeychain.readResult(for: "srv_p1_2_probe")
+checkEqual(failRead, .failed(errSecInteractionNotAllowed), "P1.2 readResult 保留失败原因")
+checkEqual(ProtocolLogic.credentialDecision(from: failRead), .readFailed,
+           "P1.2 钥匙串读取失败绝不等同无密码 guest")
+SMBKeychain.readOverride = { _ in .notFound }
+check(settingsSrc.contains("SMBKeychain.readResult(for: remoteName)"), "P1.2 测试连接读取结果区分失败")
+check(settingsSrc.contains("case .failed:\n                    DispatchQueue.main.async {"),
+      "P1.2 测试连接钥匙串失败给出错误而非跳过认证")
+
+// P1.3 SMB 卸载/断线后 tick 自动重挂
+checkEqual(ProtocolLogic.smbTickDecision(isMounted: false, isReadable: false, transportReady: true),
+           .remount, "P1.3 SMB 已卸载时 tick 决定自动重挂")
+checkEqual(ProtocolLogic.smbTickDecision(isMounted: true, isReadable: false, transportReady: true),
+           .remount, "P1.3 SMB 挂载不可读时 tick 决定自动重挂")
+checkEqual(ProtocolLogic.smbTickDecision(isMounted: true, isReadable: true, transportReady: true),
+           .healthyMounted, "P1.3 SMB 挂载健康时保持")
+checkEqual(ProtocolLogic.smbTickDecision(isMounted: false, isReadable: false, transportReady: false),
+           .transportFailed, "P1.3 SMB 传输未就绪时报错不误挂")
+check(smbMountSrc.contains("ProtocolLogic.smbTickDecision("),
+      "P1.3 ServerMount.tick 使用自动重挂决策")
+check(!smbMountSrc.contains("if isSMB { return isServiceHealthy() }"),
+      "P1.3 waitForService SMB 不再要求卷已挂载")
+check(smbMountSrc.contains("private func isSMBTransportReady() -> Bool"),
+      "P1.3 SMB 传输就绪独立于挂载状态")
+
+// P1.4 连接测试分层：主线程快照、手填共享未验证不得宣称可达、认证失败不显示绿勾
+checkEqual(ProtocolLogic.resolveSMBTestShare(manualShare: "", discoveredShares: ["DD", "NIU"],
+                                             discoveryIssue: nil, hasPassword: false),
+           .verified(selected: "DD", autoSelected: true),
+           "P1.4 空共享名自动选择首个已发现共享")
+checkEqual(ProtocolLogic.resolveSMBTestShare(manualShare: "niu", discoveredShares: ["DD", "NIU"],
+                                             discoveryIssue: nil, hasPassword: false),
+           .verified(selected: "NIU", autoSelected: false),
+           "P1.4 手填共享在发现列表中（大小写不敏感）才判定可达")
+let unverified = ProtocolLogic.resolveSMBTestShare(
+    manualShare: "MYSTERY", discoveredShares: ["DD", "NIU"], discoveryIssue: nil, hasPassword: false
+)
+checkEqual(unverified,
+           .failed(messageKey: "SMB 共享名不在自动发现列表中：请从下拉列表选择，或填写密码后测试"),
+           "P1.4 手填共享不在发现列表且无密码时不宣称可达")
+checkEqual(ProtocolLogic.resolveSMBTestShare(manualShare: "MYSTERY", discoveredShares: ["DD", "NIU"],
+                                             discoveryIssue: nil, hasPassword: true),
+           .needsAuthProbe(selected: "MYSTERY"),
+           "P1.4 手填共享不在列表但有密码时继续认证探测")
+checkEqual(ProtocolLogic.resolveSMBTestShare(manualShare: "NIU", discoveredShares: [],
+                                             discoveryIssue: .authRequired, hasPassword: true),
+           .needsAuthProbe(selected: "NIU"),
+           "P1.4 guest 枚举被拒但手填共享且有密码时走认证探测")
+checkEqual(ProtocolLogic.resolveSMBTestShare(manualShare: "", discoveredShares: [],
+                                             discoveryIssue: .authRequired, hasPassword: true),
+           .failed(messageKey: SMBShareDiscoveryIssue.authRequired.messageKey),
+           "P1.4 无法列共享且未手填共享时失败")
+let authFailMessage = ProtocolLogic.smbAuthTestMessage(
+    mounted: false,
+    failureKey: ServerMount.smbErrorHint(from: "Authentication error", status: 1)
+)
+check(authFailMessage.hasPrefix("✗ "), "P1.4 认证失败显示红色 ✗ 而非绿色 ✓")
+check(!authFailMessage.hasPrefix("✓"), "P1.4 认证失败文案不得以绿色 ✓ 开头")
+check(ProtocolLogic.smbAuthTestMessage(mounted: true, failureKey: "").hasPrefix("✓ "),
+      "P1.4 认证成功才显示绿色 ✓")
+check(settingsSrc.contains("let manualShare = draft.smbShare.trimmingCharacters(in: .whitespacesAndNewlines)"),
+      "P1.4 测试连接在主线程快照共享名")
+check(!settingsSrc.contains("let share = draft.smbShare.trimmingCharacters(in: .whitespacesAndNewlines)\n                let effectivePassword"),
+      "P1.4 后台队列不再读取 draft.smbShare")
+check(settingsSrc.contains("ProtocolLogic.resolveSMBTestShare("),
+      "P1.4 测试连接使用统一共享可达性判定")
+
+// P1.5 保存时空白共享名异步发现（不阻塞主线程）
+var planProfile = t3dSMB
+planProfile.smbShare = ""
+checkEqual(ProtocolLogic.smbSavePlan(for: planProfile),
+           .discoverInBackground(host: planProfile.host, port: planProfile.port),
+           "P1.5 SMB 空共享名保存走后台发现计划")
+checkEqual(ProtocolLogic.smbSavePlan(for: t3dSMB), .persistImmediately,
+           "P1.5 SMB 已填共享名保存立即落盘")
+check(settingsSrc.contains("saving = true") && settingsSrc.contains("DispatchQueue.global(qos: .userInitiated).async {"),
+      "P1.5 save 使用后台异步发现与 loading 状态")
+check(!settingsSrc.contains("let found = SMBShareDiscovery.discover(host: p.host, port: p.port)"),
+      "P1.5 save 不再在主线程同步调用 8 秒发现")
+
+// P2 共享名解析：保留 Disk 前缀共享与内部多空格，过滤管理/打印/管道共享
+func p2SMBRow(_ share: String, type: String = "Disk", comment: String = "") -> String {
+    let pad = max(2, 48 - share.utf8.count)
+    let tail = type + (comment.isEmpty ? "" : "    " + comment)
+    return share + String(repeating: " ", count: pad) + tail
+}
+let p2Output = [
+    "Share                                           Type    Comments",
+    "-------------------------------",
+    p2SMBRow("Disk"),
+    p2SMBRow("Disk Backup"),
+    p2SMBRow("DiskStation", comment: "Disk"),
+    p2SMBRow("My  Share"),
+    p2SMBRow("家庭共享"),
+    p2SMBRow("DD"),
+    p2SMBRow("IPC$", type: "Pipe", comment: "IPC share"),
+    p2SMBRow("PRINTER$", type: "Print", comment: "Printer"),
+    p2SMBRow("C$", comment: "Default share"),
+    p2SMBRow("ADMIN$", comment: "Remote Admin")
+].joined(separator: "\n")
+checkEqual(ProtocolLogic.parseSMBShareList(p2Output),
+           ["Disk", "Disk Backup", "DiskStation", "My  Share", "家庭共享", "DD"],
+           "P2 解析保留以 Disk 开头与含连续空格的共享名，过滤管理/打印/管道共享")
+checkEqual(ProtocolLogic.parseSMBShareList("Disk  Disk\nDisk Backup  Disk\nDiskStation  Disk\n"),
+           ["Disk", "Disk Backup", "DiskStation"],
+           "P2 紧凑输出同样保留 Disk 前缀共享名")
+checkEqual(ProtocolLogic.parseSMBShareList("My  Share  Disk\n"),
+           ["My Share"],
+           "P2 无表头紧凑格式下分隔符与共享名内部空格无法区分时按列切分")
+check(ProtocolLogic.parseSMBShareList(p2Output).contains("My  Share"),
+      "P2 表头对齐输出保留共享名内部连续空格")
+
+// P2 smbutil 主机允许清单收严
+check(ProtocolLogic.smbutilViewArguments(host: "nas.local", port: 445) != nil,
+      "P2 合法主机名允许")
+check(ProtocolLogic.smbutilViewArguments(host: "192.168.10.100", port: 445) != nil,
+      "P2 合法 IPv4 允许")
+check(ProtocolLogic.smbutilViewArguments(host: "[fe80::1]", port: 445) != nil,
+      "P2 合法 IPv6 字面量允许")
+checkEqual(ProtocolLogic.validatedHost("[192.168.10.100]"), "192.168.10.100",
+           "P2 主机规范化去除方括号")
+check(ProtocolLogic.smbutilViewArguments(host: "bad host", port: 445) == nil,
+      "P2 拒绝含空白主机")
+check(ProtocolLogic.smbutilViewArguments(host: "host;rm", port: 445) == nil,
+      "P2 拒绝含分号主机")
+check(ProtocolLogic.smbutilViewArguments(host: "-oProxyCommand=x", port: 445) == nil,
+      "P2 拒绝以连字符开头或含等号主机")
+check(ProtocolLogic.smbutilViewArguments(host: "host@evil", port: 445) == nil,
+      "P2 拒绝含 @ 主机")
+check(ProtocolLogic.smbutilViewArguments(host: "nas..local", port: 445) == nil,
+      "P2 拒绝空标签域名")
+check(ProtocolLogic.smbutilViewArguments(host: "nas$local", port: 445) == nil,
+      "P2 拒绝含非法字符主机")
+
+// P2 测试按钮：SMB 共享名为空仍允许触发自动发现；非法共享名禁用
+check(ProtocolLogic.canTestConnection(proto: .smb, host: "nas.local", port: 445, share: ""),
+      "P2 canTest 在 SMB 共享名为空时允许测试以触发自动发现")
+check(ProtocolLogic.canTestConnection(proto: .smb, host: "nas.local", port: 445, share: "NIU"),
+      "P2 canTest 合法共享名允许")
+check(!ProtocolLogic.canTestConnection(proto: .smb, host: "nas.local", port: 445, share: "192.168.1.1"),
+      "P2 canTest 非法共享名禁用")
+check(settingsSrc.contains("ProtocolLogic.canTestConnection("),
+      "P2 设置界面使用统一 canTest 判定")
+
+// P2 probeSMBAuth umount 有界超时（替换无超时 waitUntilExit 阻塞）
+check(settingsSrc.contains("executable: \"/sbin/umount\"") && !settingsSrc.contains("um.waitUntilExit()"),
+      "P2 probeSMBAuth umount 使用有界超时进程，不再永久阻塞")
+
+// MARK: - 收尾：恢复测试钩子、清理临时目录、断言真实配置未变
+
+SMBKeychain.saveOverride = t3dOrigSaveOverride
+SMBKeychain.readOverride = t3dOrigReadOverride
+SMBKeychain.deleteOverride = t3dOrigDeleteOverride
+AppModel.mountActivityForTesting = t3dOrigMountActivity
+AppStore.supportDirOverrideForTesting = t3dOrigSupportOverride
+_ = try? FileManager.default.removeItem(at: tmpRoot)
+let realUserConfigAfter = try? Data(contentsOf: realUserConfigURL)
+check(realUserConfigBefore == realUserConfigAfter,
+      "P0 测试前后用户真实 config.json 字节完全不变")
 
 print("")
 print("RESULT: \(passed) PASS, \(failed) FAIL")
