@@ -1354,8 +1354,8 @@ checkEqual(ProtocolLogic.smbPostMountOutcome(exitStatus: 0, ready: false), .pend
            "T4d mount_smbfs 退出码 0 但尚未就绪不误记为失败")
 checkEqual(ProtocolLogic.smbPostMountOutcome(exitStatus: 1, ready: false), .failed,
            "T4d mount_smbfs 非 0 退出且未就绪判定失败")
-checkEqual(ProtocolLogic.smbPostMountOutcome(exitStatus: 1, ready: true), .mounted,
-           "T4d 卷已就绪时不受退出码干扰")
+checkEqual(ProtocolLogic.smbPostMountOutcome(exitStatus: 1, ready: true), .failed,
+           "T4h 非 0 退出即使卷已就绪也判定失败，避免误报挂载成功")
 check(smbMountSrc.contains("waitForSMBMountReady(timeout: Self.smbMountReadyTimeout)"),
       "T4d 挂载后检查使用有界就绪轮询窗口")
 check(smbMountSrc.contains("private func waitForSMBMountReady(timeout: TimeInterval) -> Bool"),
@@ -1561,14 +1561,33 @@ checkEqual(t4eOK.status, 0, "T4e 正常子进程退出码 0")
 check(!t4eOK.timedOut && t4eOK.output.contains("t4e-hello"), "T4e 正常子进程输出捕获正常")
 
 // 17.2 超时 + 忽略 SIGTERM：不崩溃、SIGKILL 回收、有界返回
+// 先用 ready/go 屏障确保 trap 已安装且 sleep 已 exec 后才进入超时窗口，消除高负载下 SIGTERM 早到竞态。
 let t4ePidFile = t4eBase.appendingPathComponent("ignore-term.pid")
-let t4eIgnoreScript = "echo $$ > \(t4eShQuote(t4ePidFile.path)); trap '' TERM; exec /bin/sleep 30"
+let t4eReadyFile = t4eBase.appendingPathComponent("ignore-term.ready")
+let t4eGoFile = t4eBase.appendingPathComponent("ignore-term.go")
+try? FileManager.default.removeItem(at: t4eReadyFile)
+try? FileManager.default.removeItem(at: t4eGoFile)
+try? FileManager.default.removeItem(at: t4ePidFile)
+let t4eIgnoreScript = """
+trap '' TERM
+echo $$ > \(t4eShQuote(t4ePidFile.path))
+: > \(t4eShQuote(t4eReadyFile.path))
+while [ ! -f \(t4eShQuote(t4eGoFile.path)) ]; do sleep 0.01; done
+exec /bin/sleep 30
+"""
+DispatchQueue.global(qos: .utility).async {
+    let deadline = Date().addingTimeInterval(4.0)
+    while Date() < deadline && !FileManager.default.fileExists(atPath: t4eReadyFile.path) {
+        usleep(5_000)
+    }
+    FileManager.default.createFile(atPath: t4eGoFile.path, contents: Data())
+}
 let t4eIgnoreStart = Date()
-let t4eIgnoreResult = BoundedProcess.run(executable: "/bin/sh", arguments: ["-c", t4eIgnoreScript], timeout: 0.3)
+let t4eIgnoreResult = BoundedProcess.run(executable: "/bin/sh", arguments: ["-c", t4eIgnoreScript], timeout: 1.5)
 let t4eIgnoreElapsed = Date().timeIntervalSince(t4eIgnoreStart)
 check(t4eIgnoreResult.timedOut, "T4e 忽略 SIGTERM 的挂起子进程超时被识别")
 checkEqual(t4eIgnoreResult.status, 9, "T4e 超时后 SIGKILL 回收并返回真实退出码 9（不触发 terminationStatus 异常）")
-check(t4eIgnoreElapsed >= 0.25 && t4eIgnoreElapsed < 5.0,
+check(t4eIgnoreElapsed >= 1.2 && t4eIgnoreElapsed < 6.0,
       "T4e 超时终止回收有界（\(String(format: "%.2f", t4eIgnoreElapsed))s）")
 let t4eIgnorePid = Int32(((try? String(contentsOf: t4ePidFile, encoding: .utf8)) ?? "")
     .trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
@@ -1775,6 +1794,276 @@ ServerMount.readableProbeForTesting = t4eOrigReadableProbe
 ServerMount.forceUnmountHookForTesting = t4eOrigForceHook
 ServerMount.desktopRootOverrideForTesting = t4eOrigDesktopRoot
 ServerMount.mountsRootOverrideForTesting = t4eOrigMountsRoot
+
+// MARK: - 18. T4h：后台卸载重试身份校验/取消令牌/一次性有界 + 桌面隔离 + 非 SMB 文案
+
+check(boundedSrc.contains("finished = true\n        condition.broadcast()\n        condition.unlock()"),
+      "T4h P2-4 ProcessExitMonitor.markFinished 在锁内 broadcast 再解锁")
+check(smbMountSrc.contains("static func invalidateUnmountRetry(for path: String"),
+      "T4h P1-1 提供按路径失效后台重试的 generation/token 入口")
+check(smbMountSrc.contains("currentMountIdentity(_ path: String)") &&
+      smbMountSrc.contains("f_fsid") && smbMountSrc.contains("f_fstypename") &&
+      smbMountSrc.contains("f_mntfromname"),
+      "T4h P1-1 调度时记录 statfs 卷身份 f_fsid/fstypename/mntfromname")
+check(smbMountSrc.contains("有界重试，不再重复调度") &&
+      smbMountSrc.contains("挂载身份已变化") &&
+      smbMountSrc.contains("已恢复可读/健康，不再需要卸载"),
+      "T4h P1-1 后台重试执行前校验卷身份并支持恢复可读取消")
+check(smbMountSrc.contains("SMB 新挂载成功") && smbMountSrc.contains("WebDAV 新挂载成功") &&
+      smbMountSrc.contains("配置已更新") && smbMountSrc.contains("关闭卸载") &&
+      smbMountSrc.contains("停止服务") && smbMountSrc.contains("卸载成功") &&
+      smbMountSrc.contains("挂载健康可读") && smbMountSrc.contains("挂载已恢复可读"),
+      "T4h P1-1 挂载成功/卸载成功/恢复健康/apply/shutdown/stop 使旧重试链失效")
+check(smbMountSrc.contains("unmountPathLock(for path: String)") &&
+      smbMountSrc.contains("lock.lock()\n        let outcome = performUnmountAttempt("),
+      "T4h P1-1 每路径卸载串行锁避免前景/后台并发 umount/diskutil")
+check(smbMountSrc.contains("performUmount(cancelIfReadable: true)"),
+      "T4h P1-1 SMB 不可读强制卸载附带恢复可读取消检测")
+check(smbMountSrc.contains("let old = Self.desktopRoot.appendingPathComponent(oldName)") &&
+      !smbMountSrc.contains("homeDirectoryForCurrentUser\n                    .appendingPathComponent(\"Desktop/"),
+      "T4h P2-1 apply 改名清理旧桌面软链改用 Self.desktopRoot 尊重测试隔离")
+
+final class T4hLockedBox<T> {
+    private let lock = NSLock()
+    private var value: T
+    init(_ value: T) { self.value = value }
+    func get() -> T {
+        lock.lock(); defer { lock.unlock() }
+        return value
+    }
+    func set(_ newValue: T) {
+        lock.lock(); value = newValue; lock.unlock()
+    }
+}
+
+let t4hBase = tmpRoot.appendingPathComponent("t4h", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4hBase, withIntermediateDirectories: true)
+
+func t4hWriteFailUmountScript(_ dir: URL, countFile: URL) -> URL {
+    let script = dir.appendingPathComponent("fake-umount-count.sh")
+    let content = """
+#!/bin/sh
+c=$(cat \(t4eShQuote(countFile.path)) 2>/dev/null || echo 0)
+c=$((c + 1))
+echo "$c" > \(t4eShQuote(countFile.path))
+exit 1
+"""
+    let ok = t4eWriteScript(script, content)
+    check(ok, "T4h 构造统计调用的 fake umount 脚本")
+    return script
+}
+
+let t4hOrigIdentityProvider = ServerMount.mountIdentityProviderForTesting
+let t4hIdA = MountIdentity(fsid: 0xA1, fstype: "smbfs", mntfrom: "//u@nas/share")
+let t4hIdB = MountIdentity(fsid: 0xB2, fstype: "webdav", mntfrom: "http://127.0.0.1:9999/")
+let t4hIdentityBox = T4hLockedBox<MountIdentity>(t4hIdA)
+ServerMount.mountIdentityProviderForTesting = { _ in t4hIdentityBox.get() }
+
+// 18.1 重试期间同一路径换成新卷（新 SMB 或 WebDAV，身份变化）：旧重试必须 no-op
+let t4hIdDir = t4hBase.appendingPathComponent("identity-change", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4hIdDir, withIntermediateDirectories: true)
+let t4hIdMarker = t4hIdDir.appendingPathComponent("mounted")
+try? "1".write(to: t4hIdMarker, atomically: true, encoding: .utf8)
+let t4hIdCount = t4hIdDir.appendingPathComponent("count")
+let t4hIdScript = t4hWriteFailUmountScript(t4hIdDir, countFile: t4hIdCount)
+let t4hIdLogs = T4eLogBox()
+let t4hIdResult = ServerMount.forceUnmount(
+    path: t4hIdDir.path,
+    umountExecutable: t4hIdScript.path,
+    diskutilExecutable: "/usr/bin/false",
+    umountTimeout: 1.0,
+    diskutilTimeout: 1.0,
+    backgroundRetries: 1,
+    retryDelay: 0.4,
+    isMounted: { _ in FileManager.default.fileExists(atPath: t4hIdMarker.path) },
+    log: { t4hIdLogs.append($0) },
+    isSMB: true
+)
+check(!t4hIdResult, "T4h P1-1 身份变化用例：前景卸载失败并转后台重试")
+t4hIdentityBox.set(t4hIdB)
+let t4hIdCancelled = t4eWait(timeout: 2.5) { t4hIdLogs.contains("挂载身份已变化") }
+check(t4hIdCancelled, "T4h P1-1 后台重试发现卷身份变化（新卷/换 WebDAV）即取消并记日志")
+checkEqual((try? String(contentsOf: t4hIdCount, encoding: .utf8)) ?? "", "1\n",
+           "T4h P1-1 卷身份变化后旧重试未再次执行 umount")
+check(FileManager.default.fileExists(atPath: t4hIdMarker.path),
+      "T4h P1-1 新挂载卷未被旧后台重试卸载")
+
+// 18.2 重试期间卷恢复可读：旧重试必须 no-op
+let t4hRecDir = t4hBase.appendingPathComponent("recovered-readable", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4hRecDir, withIntermediateDirectories: true)
+let t4hRecMarker = t4hRecDir.appendingPathComponent("mounted")
+try? "1".write(to: t4hRecMarker, atomically: true, encoding: .utf8)
+let t4hRecCount = t4hRecDir.appendingPathComponent("count")
+let t4hRecScript = t4hWriteFailUmountScript(t4hRecDir, countFile: t4hRecCount)
+let t4hRecoveredFlag = T4hLockedBox(false)
+t4hIdentityBox.set(t4hIdA)
+let t4hRecLogs = T4eLogBox()
+let t4hRecResult = ServerMount.forceUnmount(
+    path: t4hRecDir.path,
+    umountExecutable: t4hRecScript.path,
+    diskutilExecutable: "/usr/bin/false",
+    umountTimeout: 1.0,
+    diskutilTimeout: 1.0,
+    backgroundRetries: 1,
+    retryDelay: 0.4,
+    isMounted: { _ in FileManager.default.fileExists(atPath: t4hRecMarker.path) },
+    log: { t4hRecLogs.append($0) },
+    isSMB: true,
+    cancelIf: { t4hRecoveredFlag.get() }
+)
+check(!t4hRecResult, "T4h P1-1 恢复可读用例：前景卸载失败并转后台重试")
+t4hRecoveredFlag.set(true)
+let t4hRecCancelled = t4eWait(timeout: 2.5) { t4hRecLogs.contains("已恢复可读/健康，不再需要卸载") }
+check(t4hRecCancelled, "T4h P1-1 后台重试前卷恢复可读即取消并记日志")
+checkEqual((try? String(contentsOf: t4hRecCount, encoding: .utf8)) ?? "", "1\n",
+           "T4h P1-1 卷恢复可读后旧重试未再次执行 umount")
+check(FileManager.default.fileExists(atPath: t4hRecMarker.path),
+      "T4h P1-1 恢复可读的卷未被旧后台重试卸载")
+
+// 18.3 generation/token 失效：挂载成功/apply/shutdown/stop 后排队的 asyncAfter 必须 no-op
+let t4hInvDir = t4hBase.appendingPathComponent("invalidated", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4hInvDir, withIntermediateDirectories: true)
+let t4hInvMarker = t4hInvDir.appendingPathComponent("mounted")
+try? "1".write(to: t4hInvMarker, atomically: true, encoding: .utf8)
+let t4hInvCount = t4hInvDir.appendingPathComponent("count")
+let t4hInvScript = t4hWriteFailUmountScript(t4hInvDir, countFile: t4hInvCount)
+t4hIdentityBox.set(t4hIdA)
+let t4hInvLogs = T4eLogBox()
+let t4hInvResult = ServerMount.forceUnmount(
+    path: t4hInvDir.path,
+    umountExecutable: t4hInvScript.path,
+    diskutilExecutable: "/usr/bin/false",
+    umountTimeout: 1.0,
+    diskutilTimeout: 1.0,
+    backgroundRetries: 1,
+    retryDelay: 0.4,
+    isMounted: { _ in FileManager.default.fileExists(atPath: t4hInvMarker.path) },
+    log: { t4hInvLogs.append($0) },
+    isSMB: true
+)
+check(!t4hInvResult, "T4h P1-1 失效用例：前景卸载失败并转后台重试")
+let t4hInvCancelLogs = T4eLogBox()
+ServerMount.invalidateUnmountRetry(for: t4hInvDir.path, reason: "新挂载成功",
+                                   log: { t4hInvCancelLogs.append($0) })
+check(t4hInvCancelLogs.contains("已取消"), "T4h P1-1 挂载成功/apply 使旧后台重试链失效并记日志")
+_ = t4eWait(timeout: 1.0) { false }
+checkEqual((try? String(contentsOf: t4hInvCount, encoding: .utf8)) ?? "", "1\n",
+           "T4h P1-1 generation 失效后旧重试 asyncAfter 成为 no-op 未执行 umount")
+check(FileManager.default.fileExists(atPath: t4hInvMarker.path),
+      "T4h P1-1 失效后挂载点未被旧后台重试卸载")
+
+// 18.4 同一卷身份重试链有界一次性：耗尽后 tick 再次调用也不得无限重排
+let t4hExDir = t4hBase.appendingPathComponent("exhausted", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4hExDir, withIntermediateDirectories: true)
+let t4hExMarker = t4hExDir.appendingPathComponent("mounted")
+try? "1".write(to: t4hExMarker, atomically: true, encoding: .utf8)
+let t4hExCount = t4hExDir.appendingPathComponent("count")
+let t4hExScript = t4hWriteFailUmountScript(t4hExDir, countFile: t4hExCount)
+t4hIdentityBox.set(t4hIdA)
+let t4hExLogs = T4eLogBox()
+let t4hExIsMounted: (String) -> Bool = { _ in FileManager.default.fileExists(atPath: t4hExMarker.path) }
+let t4hExResult1 = ServerMount.forceUnmount(
+    path: t4hExDir.path,
+    umountExecutable: t4hExScript.path,
+    diskutilExecutable: "/usr/bin/false",
+    umountTimeout: 1.0,
+    diskutilTimeout: 1.0,
+    backgroundRetries: 1,
+    retryDelay: 0.1,
+    isMounted: t4hExIsMounted,
+    log: { t4hExLogs.append($0) },
+    isSMB: true
+)
+check(!t4hExResult1, "T4h 有界耗尽用例：首次前景卸载失败并调度后台一次")
+let t4hExhaustedLogged = t4eWait(timeout: 5.0) { t4hExLogs.contains("SMB 卸载后台重试仍失败") }
+check(t4hExhaustedLogged, "T4h 后台有界重试耗尽后记录仍失败")
+checkEqual((try? String(contentsOf: t4hExCount, encoding: .utf8)) ?? "", "2\n",
+           "T4h 后台重试有界（前景 + 后台共 2 次）")
+let t4hExResult2 = ServerMount.forceUnmount(
+    path: t4hExDir.path,
+    umountExecutable: t4hExScript.path,
+    diskutilExecutable: "/usr/bin/false",
+    umountTimeout: 1.0,
+    diskutilTimeout: 1.0,
+    backgroundRetries: 1,
+    retryDelay: 0.1,
+    isMounted: t4hExIsMounted,
+    log: { t4hExLogs.append($0) },
+    isSMB: true
+)
+check(!t4hExResult2, "T4h tick 再次卸载失败返回未卸载")
+check(t4hExLogs.contains("不再重复调度"),
+      "T4h P1-1 同一卷身份耗尽有界重试后 tick 不得无限重排")
+_ = t4eWait(timeout: 1.5) { false }
+checkEqual((try? String(contentsOf: t4hExCount, encoding: .utf8)) ?? "", "3\n",
+           "T4h 同一卷身份不再追加第二次后台重试（仅新增 1 次前景尝试）")
+check(FileManager.default.fileExists(atPath: t4hExMarker.path),
+      "T4h 耗尽后挂载状态保持，交由用户/网络恢复处理")
+
+// 18.5 P2-7 非 SMB 卸载失败文案不写死 SMB/NAS
+let t4hNonSMBLogs = T4eLogBox()
+let t4hNonSMBResult = ServerMount.forceUnmount(
+    path: t4hExDir.path,
+    umountExecutable: "/usr/bin/false",
+    diskutilExecutable: "/usr/bin/false",
+    umountTimeout: 1.0,
+    diskutilTimeout: 1.0,
+    backgroundRetries: 0,
+    retryDelay: 0,
+    isMounted: t4hExIsMounted,
+    log: { t4hNonSMBLogs.append($0) },
+    isSMB: false
+)
+check(!t4hNonSMBResult, "T4h P2-7 非 SMB 卸载失败有界返回")
+let t4hNonSMBText = t4hNonSMBLogs.snapshot().joined(separator: "\n")
+check(t4hNonSMBText.contains("卸载失败或超时") &&
+      !t4hNonSMBText.contains("SMB") && !t4hNonSMBText.contains("NAS"),
+      "T4h P2-7 非 SMB 卸载失败文案不写死 SMB/NAS")
+
+ServerMount.mountIdentityProviderForTesting = t4hOrigIdentityProvider
+
+// 18.6 P2-1 apply 改名清理旧桌面软链必须使用隔离 desktopRoot，不触碰真实 ~/Desktop
+let t4hOrigDesktopRoot = ServerMount.desktopRootOverrideForTesting
+let t4hOrigMountsRoot = ServerMount.mountsRootOverrideForTesting
+let t4hApplyDesktop = t4hBase.appendingPathComponent("apply-desktop", isDirectory: true)
+let t4hApplyMounts = t4hBase.appendingPathComponent("apply-mounts", isDirectory: true)
+try? FileManager.default.createDirectory(at: t4hApplyDesktop, withIntermediateDirectories: true)
+try? FileManager.default.createDirectory(at: t4hApplyMounts, withIntermediateDirectories: true)
+ServerMount.desktopRootOverrideForTesting = t4hApplyDesktop.path
+ServerMount.mountsRootOverrideForTesting = t4hApplyMounts.path
+var t4hOldProfile = ServerProfile()
+t4hOldProfile.id = UUID()
+t4hOldProfile.name = "T4hOldName"
+t4hOldProfile.host = "127.0.0.1"
+t4hOldProfile.port = 445
+t4hOldProfile.protocolType = .smb
+t4hOldProfile.smbShare = "NIU"
+t4hOldProfile.username = "u"
+t4hOldProfile.enabled = false
+let t4hApplyMount = ServerMount(
+    profile: t4hOldProfile,
+    slug: "T4hApplySlug",
+    remoteName: "srv_t4h_apply",
+    confURL: t4hBase.appendingPathComponent("t4h-apply.conf"),
+    rcloneURL: URL(fileURLWithPath: "/usr/bin/true"),
+    logURL: t4hBase.appendingPathComponent("t4h-apply.log")
+)
+let t4hOldAlias = t4hApplyDesktop.appendingPathComponent("T4hOldName")
+try? FileManager.default.createSymbolicLink(atPath: t4hOldAlias.path,
+                                            withDestinationPath: t4hApplyMounts.path)
+check((try? FileManager.default.destinationOfSymbolicLink(atPath: t4hOldAlias.path)) != nil,
+      "T4h P2-1 apply 测试前置：隔离桌面存在旧名软链")
+var t4hNewProfile = t4hOldProfile
+t4hNewProfile.name = "T4hNewName"
+t4hApplyMount.apply(profile: t4hNewProfile, slug: "T4hApplySlug")
+let t4hApplyDone = t4eWait(timeout: 2.0) {
+    (try? FileManager.default.destinationOfSymbolicLink(atPath: t4hOldAlias.path)) == nil &&
+    t4hApplyMount.message == L("已停用")
+}
+check(t4hApplyDone && (try? FileManager.default.destinationOfSymbolicLink(atPath: t4hOldAlias.path)) == nil,
+      "T4h P2-1 apply 改名清理旧桌面软链走隔离 desktopRoot")
+ServerMount.desktopRootOverrideForTesting = t4hOrigDesktopRoot
+ServerMount.mountsRootOverrideForTesting = t4hOrigMountsRoot
 
 // MARK: - 收尾：恢复测试钩子、清理临时目录、断言真实配置未变
 

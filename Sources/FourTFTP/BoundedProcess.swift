@@ -24,8 +24,8 @@ final class ProcessExitMonitor {
     func markFinished() {
         condition.lock()
         finished = true
-        condition.unlock()
         condition.broadcast()
+        condition.unlock()
     }
 
     /// 有界等待进程退出并返回退出码；若超时仍未确认退出则返回 nil（绝不读取 terminationStatus）。

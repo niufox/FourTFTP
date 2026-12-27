@@ -1,6 +1,14 @@
 import Foundation
 import AppKit
 
+/// 挂载卷身份：调度后台卸载重试时用 statfs 记录，每次重试执行 umount 前校验仍为同一卷，
+/// 避免误卸已恢复可读或同一路径重新挂载的新卷（含 SMB / WebDAV）。
+struct MountIdentity: Equatable {
+    let fsid: UInt64
+    let fstype: String
+    let mntfrom: String
+}
+
 /// 一台服务器对应一个实例：
 /// - SFTP：rclone WebDAV 守护 + /sbin/mount_webdav 挂到 ~/Mounts/<slug>（原路径零回归）
 /// - SMB：macOS 原生 /sbin/mount_smbfs 挂到 ~/Mounts/<slug>，凭据存钥匙串，隔离 HOME 的 0600 nsmb.conf 仅认证期含密码
@@ -95,8 +103,25 @@ final class ServerMount: ObservableObject, Identifiable {
     static let diskutilUnmountTimeout: TimeInterval = 10
     static let unmountBackgroundRetries = 2
     static let unmountRetryDelay: TimeInterval = 2.0
+    /// 测试专用：覆盖挂载卷身份探测，验证后台重试在卷身份变化时必须取消。
+    static var mountIdentityProviderForTesting: ((String) -> MountIdentity?)?
+
+    private struct UnmountRetryPlan {
+        let token: UUID
+        let generation: Int
+        let identity: MountIdentity
+        let cancelIf: (() -> Bool)?
+    }
+
     private static let unmountRetryLock = NSLock()
-    private static var unmountRetryScheduled: Set<String> = []
+    /// 每路径至多一条后台重试链；token / generation 变化后已排队的 asyncAfter 任务成为 no-op。
+    private static var unmountRetryScheduled: [String: UnmountRetryPlan] = [:]
+    private static var unmountRetryGeneration: [String: Int] = [:]
+    /// 同一挂载卷耗尽一次有界重试后记录身份，避免 tick 周期性再次排重试（一次性有界）。
+    private static var unmountRetryExhausted: [String: MountIdentity] = [:]
+    /// 每路径卸载串行锁：前景 umount / diskutil 与后台重试互斥，绝不并发执行。
+    private static let unmountPathLockTable = NSLock()
+    private static var unmountPathLocks: [String: NSLock] = [:]
 
     var isSMB: Bool { profile.protocolType == .smb }
     var mountPoint: String { "\(Self.mountsRoot)/\(slug)" }
@@ -190,6 +215,8 @@ final class ServerMount: ObservableObject, Identifiable {
         started = false
         queue.async { [weak self] in
             guard let self = self else { return }
+            Self.invalidateUnmountRetry(for: self.mountPoint, reason: "停止服务",
+                                        log: { [weak self] msg in self?.appendLog(msg) })
             if unmount { self.performUmount() }
             self.stopDaemon()
             self.removeDesktopAlias()
@@ -203,7 +230,8 @@ final class ServerMount: ObservableObject, Identifiable {
     func terminateChildren() {
         if isVolumeMounted() {
             Self.forceUnmount(path: mountPoint, backgroundRetries: 0,
-                              log: { [weak self] msg in self?.appendLog(msg) })
+                              log: { [weak self] msg in self?.appendLog(msg) },
+                              isSMB: isSMB)
         }
         clearSMBPasswordNow()
         if let d = rcloneProc, d.isRunning { d.terminate() }
@@ -214,6 +242,8 @@ final class ServerMount: ObservableObject, Identifiable {
     func shutdownSync() {
         started = false
         queue.sync {
+            Self.invalidateUnmountRetry(for: self.mountPoint, reason: "关闭卸载",
+                                        log: { [weak self] msg in self?.appendLog(msg) })
             self.performUmount()
             self.stopDaemon()
             self.removeDesktopAlias()
@@ -233,6 +263,10 @@ final class ServerMount: ObservableObject, Identifiable {
         let switchedFromSMB = isSMB && new.protocolType != .smb
         queue.async { [weak self] in
             guard let self = self else { return }
+            Self.invalidateUnmountRetry(for: self.mountPoint, reason: "配置已更新",
+                                        log: { [weak self] msg in self?.appendLog(msg) })
+            Self.invalidateUnmountRetry(for: "\(Self.mountsRoot)/\(newSlug)", reason: "配置已更新",
+                                        log: { [weak self] msg in self?.appendLog(msg) })
             self.performUmount()
             self.stopDaemon()
             self.publish {
@@ -243,13 +277,13 @@ final class ServerMount: ObservableObject, Identifiable {
             self.removeDesktopAlias()
             self.removeSMBSubAlias()
             if oldName != new.displayName {
-                let old = FileManager.default.homeDirectoryForCurrentUser
-                    .appendingPathComponent("Desktop/\(oldName)")
+                let old = Self.desktopRoot.appendingPathComponent(oldName)
                 Self.removeAlias(at: old)
             }
             if oldSlug != newSlug {
                 Self.forceUnmount(path: "\(Self.mountsRoot)/\(oldSlug)",
-                                  log: { [weak self] msg in self?.appendLog(msg) })
+                                  log: { [weak self] msg in self?.appendLog(msg) },
+                                  isSMB: isSMB)
             }
             if switchedFromSMB {
                 SMBHomeFiles.removeSMBHome(self.smbHomeURL)
@@ -340,6 +374,8 @@ final class ServerMount: ObservableObject, Identifiable {
                 self.publish { self.localOK = transportReady }
                 switch decision {
                 case .healthyMounted:
+                    Self.invalidateUnmountRetry(for: self.mountPoint, reason: "挂载健康可读",
+                                                log: { [weak self] msg in self?.appendLog(msg) })
                     // 卷已健康挂载时兜底补建桌面软链（首次挂载检查超时 / 桌面软链被误删后由 tick 自愈）
                     self.ensureDesktopAliasIfNeeded()
                     self.publish {
@@ -383,6 +419,8 @@ final class ServerMount: ObservableObject, Identifiable {
                             : L("自动挂载失败")
                     }
                 } else {
+                    Self.invalidateUnmountRetry(for: self.mountPoint, reason: "挂载健康可读",
+                                                log: { [weak self] msg in self?.appendLog(msg) })
                     self.ensureDesktopAliasIfNeeded()
                     self.publish {
                         self.mounted = true
@@ -411,6 +449,8 @@ final class ServerMount: ObservableObject, Identifiable {
         publish { self.message = L("正在重连…") }
         queue.async { [weak self] in
             guard let self = self else { return }
+            Self.invalidateUnmountRetry(for: self.mountPoint, reason: "手动重连",
+                                        log: { [weak self] msg in self?.appendLog(msg) })
             self.stopDaemon()
             Thread.sleep(forTimeInterval: 0.4)
             self.performUmount()
@@ -668,17 +708,21 @@ final class ServerMount: ObservableObject, Identifiable {
                 // 宽限期后仍不可读才强制卸载，避免误卸健康挂载点。
                 appendLog("挂载点暂不可读，等待宽限期确认（\(Int(Self.smbMountReadyTimeout)) 秒）")
                 if waitForSMBMountReady(timeout: Self.smbMountReadyTimeout) {
+                    Self.invalidateUnmountRetry(for: mountPoint, reason: "挂载已恢复可读",
+                                                log: { [weak self] msg in self?.appendLog(msg) })
                     ensureDesktopAliasIfNeeded()
                     return true
                 }
                 appendLog("挂载点在宽限期后仍不可读，准备强制卸载")
-                if !performUmount() {
+                if !performUmount(cancelIfReadable: true) {
                     let msg = L("SMB 卸载超时：已转后台重试，请检查 NAS 网络与响应")
                     mountFailureMessage = msg
                     publish { self.message = msg }
                     return false
                 }
             } else {
+                Self.invalidateUnmountRetry(for: mountPoint, reason: "挂载已恢复可读",
+                                            log: { [weak self] msg in self?.appendLog(msg) })
                 ensureDesktopAliasIfNeeded()
                 return true
             }
@@ -803,6 +847,8 @@ final class ServerMount: ObservableObject, Identifiable {
             : (isVolumeMounted() && isMountReadable())
         switch ProtocolLogic.smbPostMountOutcome(exitStatus: exitStatus, ready: ready) {
         case .mounted:
+            Self.invalidateUnmountRetry(for: mountPoint, reason: "SMB 新挂载成功",
+                                        log: { [weak self] msg in self?.appendLog(msg) })
             ensureDesktopAliasIfNeeded()
             appendLog("已挂载 \(mountPoint) (smbfs) source=\(source)")
             return true
@@ -877,6 +923,8 @@ final class ServerMount: ObservableObject, Identifiable {
         Thread.sleep(forTimeInterval: 0.6)
         let ok = isVolumeMounted() && isMountReadable()
         if ok {
+            Self.invalidateUnmountRetry(for: mountPoint, reason: "WebDAV 新挂载成功",
+                                        log: { [weak self] msg in self?.appendLog(msg) })
             ensureDesktopAliasIfNeeded()
             appendLog("已挂载 \(mountPoint) (webdav)")
         } else {
@@ -896,9 +944,11 @@ final class ServerMount: ObservableObject, Identifiable {
     }
 
     @discardableResult
-    private func performUmount() -> Bool {
+    private func performUmount(cancelIfReadable: Bool = false) -> Bool {
         guard isVolumeMounted() else {
             // umount 失败或挂载点已消失时，仍清掉可能残留的桌面软链与子目录软链
+            Self.invalidateUnmountRetry(for: mountPoint, reason: "挂载点已不存在",
+                                        log: { [weak self] msg in self?.appendLog(msg) })
             removeDesktopAlias()
             removeSMBSubAlias()
             return true
@@ -907,14 +957,26 @@ final class ServerMount: ObservableObject, Identifiable {
         if let hook = Self.forceUnmountHookForTesting {
             ok = hook(mountPoint)
         } else {
-            ok = Self.forceUnmount(path: mountPoint, log: { [weak self] msg in self?.appendLog(msg) })
+            let cancelIf: (() -> Bool)? = cancelIfReadable ? { [weak self] in
+                guard let self = self else { return true }
+                return self.isVolumeMounted() && self.isMountReadable()
+            } : nil
+            ok = Self.forceUnmount(path: mountPoint,
+                                   log: { [weak self] msg in self?.appendLog(msg) },
+                                   isSMB: isSMB,
+                                   cancelIf: cancelIf)
+        }
+        if ok {
+            Self.invalidateUnmountRetry(for: mountPoint, reason: "卸载成功",
+                                        log: { [weak self] msg in self?.appendLog(msg) })
         }
         removeSMBSubAlias()
         removeDesktopAlias()
         if ok {
             appendLog("已卸载 \(mountPoint)")
         } else {
-            appendLog("卸载未完成 \(mountPoint)：已转后台有界重试，请检查 NAS 网络与响应")
+            appendLog(isSMB ? "卸载未完成 \(mountPoint)：已转后台有界重试，请检查 NAS 网络与响应"
+                            : "卸载未完成 \(mountPoint)：已转后台有界重试，请稍后重试")
         }
         return ok
     }
@@ -955,6 +1017,7 @@ final class ServerMount: ObservableObject, Identifiable {
 
     /// 有界强制卸载：前景尝试超时/失败时，转入后台固定次数有界重试并上报可操作错误。
     /// 返回 true 表示已确认卸载；false 表示卸载未完成（后台仍可能有界重试）。
+    /// 同一路径卸载操作由 unmountPathLock 串行化，避免前景与后台并发 umount / diskutil。
     @discardableResult
     static func forceUnmount(
         path: String,
@@ -965,9 +1028,13 @@ final class ServerMount: ObservableObject, Identifiable {
         backgroundRetries: Int = ServerMount.unmountBackgroundRetries,
         retryDelay: TimeInterval = ServerMount.unmountRetryDelay,
         isMounted: @escaping (String) -> Bool = { ServerMount.isPathMounted($0) },
-        log: @escaping (String) -> Void = { _ in }
+        log: @escaping (String) -> Void = { _ in },
+        isSMB: Bool = true,
+        cancelIf: (() -> Bool)? = nil
     ) -> Bool {
         if let hook = forceUnmountHookForTesting { return hook(path) }
+        let lock = unmountPathLock(for: path)
+        lock.lock()
         let outcome = performUnmountAttempt(
             path: path,
             umountExecutable: umountExecutable,
@@ -977,50 +1044,169 @@ final class ServerMount: ObservableObject, Identifiable {
             isMounted: isMounted,
             log: log
         )
-        if outcome == .unmounted { return true }
+        lock.unlock()
+        if outcome == .unmounted {
+            invalidateUnmountRetry(for: path, reason: "卸载成功", log: log)
+            return true
+        }
         if backgroundRetries > 0 {
-            log("SMB 卸载超时：已转后台有界重试（最多 \(backgroundRetries) 次），请检查 NAS 网络与响应")
+            guard let identity = currentMountIdentity(path) else {
+                log(isSMB ? "SMB 无法确认挂载卷身份：已取消后台卸载重试 \(path)"
+                          : "无法确认挂载卷身份：已取消后台卸载重试 \(path)")
+                return false
+            }
+            log(isSMB ? "SMB 卸载超时：已转后台有界重试（最多 \(backgroundRetries) 次），请检查 NAS 网络与响应"
+                      : "卸载超时：已转后台有界重试（最多 \(backgroundRetries) 次），请稍后重试")
             scheduleUnmountRetry(
                 path: path,
                 remaining: backgroundRetries,
                 delay: retryDelay,
+                identity: identity,
+                cancelIf: cancelIf,
                 umountExecutable: umountExecutable,
                 diskutilExecutable: diskutilExecutable,
                 umountTimeout: umountTimeout,
                 diskutilTimeout: diskutilTimeout,
+                isSMB: isSMB,
                 isMounted: isMounted,
                 log: log
             )
         } else {
-            log("SMB 卸载失败或超时：\(path) 仍被占用，请退出占用程序并检查 NAS 网络后重试")
+            log(isSMB ? "SMB 卸载失败或超时：\(path) 仍被占用，请退出占用程序并检查 NAS 网络后重试"
+                      : "卸载失败或超时：\(path) 仍被占用，请退出占用程序后重试")
         }
         return false
     }
 
+    /// 每路径一张卸载串行锁（懒创建）。
+    private static func unmountPathLock(for path: String) -> NSLock {
+        unmountPathLockTable.lock()
+        defer { unmountPathLockTable.unlock() }
+        if let lock = unmountPathLocks[path] { return lock }
+        let lock = NSLock()
+        unmountPathLocks[path] = lock
+        return lock
+    }
+
+    /// 当前路径挂载卷身份：statfs 的 f_fsid + f_fstypename + f_mntfromname。
+    static func currentMountIdentity(_ path: String) -> MountIdentity? {
+        if let provider = mountIdentityProviderForTesting { return provider(path) }
+        var fs = statfs()
+        guard statfs(path, &fs) == 0 else { return nil }
+        let fsid: UInt64 = withUnsafeBytes(of: fs.f_fsid) { raw in
+            var value: UInt64 = 0
+            for (idx, byte) in raw.enumerated() where idx < 8 {
+                value |= UInt64(byte) << (8 * UInt64(idx))
+            }
+            return value
+        }
+        return MountIdentity(
+            fsid: fsid,
+            fstype: fixedCString(of: fs.f_fstypename),
+            mntfrom: fixedCString(of: fs.f_mntfromname)
+        )
+    }
+
+    private static func fixedCString<T>(of value: T) -> String {
+        withUnsafeBytes(of: value) { raw in
+            guard let base = raw.bindMemory(to: CChar.self).baseAddress else { return "" }
+            return String(cString: base)
+        }
+    }
+
+    /// 使该路径旧的后台重试链失效：递增 generation、移除已排计划（待执行 asyncAfter 成 no-op）。
+    static func invalidateUnmountRetry(for path: String, reason: String, log: ((String) -> Void)? = nil) {
+        unmountRetryLock.lock()
+        unmountRetryGeneration[path, default: 0] += 1
+        let hadPlan = unmountRetryScheduled.removeValue(forKey: path) != nil
+        unmountRetryExhausted.removeValue(forKey: path)
+        unmountRetryLock.unlock()
+        if hadPlan { log?("已取消 \(path) 的后台卸载重试：\(reason)") }
+    }
+
+    private static func isUnmountRetryPlanValid(path: String, token: UUID, generation: Int) -> Bool {
+        unmountRetryLock.lock()
+        defer { unmountRetryLock.unlock() }
+        guard let plan = unmountRetryScheduled[path],
+              plan.token == token,
+              plan.generation == generation,
+              unmountRetryGeneration[path, default: 0] == generation else { return false }
+        return true
+    }
+
+    /// 后台重试取消（身份变化 / 已恢复可读）：只移除计划并记日志，不执行任何 umount。
+    private static func cancelUnmountRetryPlan(path: String, token: UUID,
+                                               log: (String) -> Void, message: String) {
+        unmountRetryLock.lock()
+        if let plan = unmountRetryScheduled[path], plan.token == token {
+            unmountRetryScheduled.removeValue(forKey: path)
+        }
+        unmountRetryLock.unlock()
+        log(message)
+    }
+
+    private static func finishUnmountRetry(path: String, token: UUID, identity: MountIdentity,
+                                           succeeded: Bool, log: (String) -> Void, message: String) {
+        unmountRetryLock.lock()
+        var owned = false
+        if let plan = unmountRetryScheduled[path], plan.token == token {
+            unmountRetryScheduled.removeValue(forKey: path)
+            if !succeeded { unmountRetryExhausted[path] = identity }
+            owned = true
+        }
+        unmountRetryLock.unlock()
+        if owned { log(message) }
+    }
+
     /// 后台有界重试：同一路径只允许一条重试链，最多 remaining 次，不无限重试/不阻塞调用队列。
+    /// 同一卷身份耗尽一次链后不再重复调度（tick 周期性调用也不会无限重排）。
     private static func scheduleUnmountRetry(
         path: String,
         remaining: Int,
         delay: TimeInterval,
+        identity: MountIdentity,
+        cancelIf: (() -> Bool)?,
         umountExecutable: String,
         diskutilExecutable: String,
         umountTimeout: TimeInterval,
         diskutilTimeout: TimeInterval,
+        isSMB: Bool,
         isMounted: @escaping (String) -> Bool,
         log: @escaping (String) -> Void
     ) {
+        let token = UUID()
         unmountRetryLock.lock()
-        let inserted = unmountRetryScheduled.insert(path).inserted
+        if let exhausted = unmountRetryExhausted[path], exhausted == identity {
+            unmountRetryLock.unlock()
+            log(isSMB ? "SMB 后台卸载重试：同一挂载 \(path) 已执行完有界重试，不再重复调度"
+                      : "后台卸载重试：同一挂载 \(path) 已执行完有界重试，不再重复调度")
+            return
+        }
+        if unmountRetryExhausted[path] != nil {
+            unmountRetryExhausted.removeValue(forKey: path)
+        }
+        guard unmountRetryScheduled[path] == nil else {
+            unmountRetryLock.unlock()
+            return
+        }
+        let generation = unmountRetryGeneration[path, default: 0]
+        unmountRetryScheduled[path] = UnmountRetryPlan(
+            token: token, generation: generation, identity: identity, cancelIf: cancelIf
+        )
         unmountRetryLock.unlock()
-        guard inserted else { return }
         runUnmountRetryStep(
             path: path,
+            token: token,
+            generation: generation,
+            identity: identity,
+            cancelIf: cancelIf,
             remaining: remaining,
             delay: delay,
             umountExecutable: umountExecutable,
             diskutilExecutable: diskutilExecutable,
             umountTimeout: umountTimeout,
             diskutilTimeout: diskutilTimeout,
+            isSMB: isSMB,
             isMounted: isMounted,
             log: log
         )
@@ -1028,18 +1214,44 @@ final class ServerMount: ObservableObject, Identifiable {
 
     private static func runUnmountRetryStep(
         path: String,
+        token: UUID,
+        generation: Int,
+        identity: MountIdentity,
+        cancelIf: (() -> Bool)?,
         remaining: Int,
         delay: TimeInterval,
         umountExecutable: String,
         diskutilExecutable: String,
         umountTimeout: TimeInterval,
         diskutilTimeout: TimeInterval,
+        isSMB: Bool,
         isMounted: @escaping (String) -> Bool,
         log: @escaping (String) -> Void
     ) {
+        let prefix = isSMB ? "SMB 后台重试" : "后台重试"
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0, delay)) {
+            guard isUnmountRetryPlanValid(path: path, token: token, generation: generation) else { return }
+            let lock = unmountPathLock(for: path)
+            lock.lock()
+            defer { lock.unlock() }
+            guard isUnmountRetryPlanValid(path: path, token: token, generation: generation) else { return }
             if !isMounted(path) {
-                finishUnmountRetry(path: path, log: log, message: "SMB 后台重试：挂载点已卸载 \(path)")
+                finishUnmountRetry(path: path, token: token, identity: identity, succeeded: true,
+                                   log: log, message: "\(prefix)：挂载点已卸载 \(path)")
+                return
+            }
+            guard let current = currentMountIdentity(path), current == identity else {
+                cancelUnmountRetryPlan(
+                    path: path, token: token, log: log,
+                    message: "\(prefix)已取消：\(path) 挂载身份已变化（可能已重新挂载或换成其它卷），不执行旧卸载"
+                )
+                return
+            }
+            if cancelIf?() == true {
+                cancelUnmountRetryPlan(
+                    path: path, token: token, log: log,
+                    message: "\(prefix)已取消：\(path) 已恢复可读/健康，不再需要卸载"
+                )
                 return
             }
             let outcome = performUnmountAttempt(
@@ -1052,36 +1264,40 @@ final class ServerMount: ObservableObject, Identifiable {
                 log: log
             )
             if outcome == .unmounted || !isMounted(path) {
-                finishUnmountRetry(path: path, log: log, message: "SMB 后台重试卸载成功 \(path)")
+                finishUnmountRetry(path: path, token: token, identity: identity, succeeded: true,
+                                   log: log, message: "\(prefix)卸载成功 \(path)")
                 return
             }
             if remaining > 1 {
                 runUnmountRetryStep(
                     path: path,
+                    token: token,
+                    generation: generation,
+                    identity: identity,
+                    cancelIf: cancelIf,
                     remaining: remaining - 1,
                     delay: delay,
                     umountExecutable: umountExecutable,
                     diskutilExecutable: diskutilExecutable,
                     umountTimeout: umountTimeout,
                     diskutilTimeout: diskutilTimeout,
+                    isSMB: isSMB,
                     isMounted: isMounted,
                     log: log
                 )
             } else {
                 finishUnmountRetry(
                     path: path,
+                    token: token,
+                    identity: identity,
+                    succeeded: false,
                     log: log,
-                    message: "SMB 卸载后台重试仍失败：挂载点 \(path) 仍被占用，请检查 NAS 连接并在访达中退出占用程序"
+                    message: isSMB
+                        ? "SMB 卸载后台重试仍失败：挂载点 \(path) 仍被占用，请检查 NAS 连接并在访达中退出占用程序"
+                        : "卸载后台重试仍失败：挂载点 \(path) 仍被占用，请退出占用程序后重试"
                 )
             }
         }
-    }
-
-    private static func finishUnmountRetry(path: String, log: (String) -> Void, message: String) {
-        unmountRetryLock.lock()
-        unmountRetryScheduled.remove(path)
-        unmountRetryLock.unlock()
-        log(message)
     }
 
     /// 桌面软链目标：SMB 有子目录时先建挂载点内的软链，桌面指向该软链；

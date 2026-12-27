@@ -344,10 +344,11 @@ enum ProtocolLogic {
         return .remount
     }
 
-    /// mount_smbfs 退出后判定：就绪即成功；未就绪但退出码为 0 视为待周期确认，不误记为失败。
+    /// mount_smbfs 退出后判定：仅退出码 0 才可能成功；退出码 0 但尚未就绪视为待周期确认。
+    /// 非 0 退出码即使挂载点恰好可读也判定失败，避免把遗留/他处挂载误报为本次挂载成功。
     static func smbPostMountOutcome(exitStatus: Int32, ready: Bool) -> SMBPostMountOutcome {
-        if ready { return .mounted }
-        return exitStatus == 0 ? .pendingAfterSuccess : .failed
+        guard exitStatus == 0 else { return .failed }
+        return ready ? .mounted : .pendingAfterSuccess
     }
 
     /// 连接测试的共享名解析：区分自动发现成功、手填共享不在列表需认证探测、以及未验证失败。
